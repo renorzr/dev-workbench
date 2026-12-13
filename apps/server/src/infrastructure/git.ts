@@ -214,28 +214,53 @@ export async function freezeWorkingCopy(
     await rm(temporary, { recursive: true, force: true });
   }
 }
-export async function workspaceDiff(path: string, baseCommit: string) {
-  let diff = await git(path, ['diff', '--no-ext-diff', '--no-textconv', baseCommit, '--']);
-  const files = await git(path, ['ls-files', '--others', '--exclude-standard', '-z']);
-  for (const file of files.split('\0').filter(Boolean)) {
-    // --no-index exits 1 when files differ; the output still contains the patch.
+const diffPreviewBytes = 256 * 1024;
+
+export async function workspaceDiff(path: string, baseCommit: string, fixedCommit?: string) {
+  const revision = fixedCommit ? [baseCommit, fixedCommit] : [baseCommit];
+  const options = ['--no-ext-diff', '--no-textconv'];
+  const untracked = fixedCommit
+    ? []
+    : (await git(path, ['ls-files', '--others', '--exclude-standard', '-z']))
+        .split('\0')
+        .filter(Boolean);
+  const summary = async () => {
+    const changed = await git(path, ['diff', ...options, '--name-status', ...revision, '--']);
+    return [
+      '差异超过页面展示上限。以下为变更文件清单，可在工作区按文件查看完整差异。',
+      changed,
+      ...untracked.map((file) => `?\t${JSON.stringify(file)}`),
+    ]
+      .filter(Boolean)
+      .join('\n');
+  };
+
+  let remaining = diffPreviewBytes;
+  const patches: string[] = [];
+  for (const args of [
+    ['diff', ...options, ...revision, '--'],
+    ...untracked.map((file) => [
+      'diff',
+      ...options,
+      '--no-index',
+      '--',
+      '/dev/null',
+      resolve(path, file),
+    ]),
+  ]) {
+    if (!remaining) return summary();
+    let patch: string;
     try {
-      diff +=
-        '\n' +
-        (await git(path, [
-          'diff',
-          '--no-ext-diff',
-          '--no-textconv',
-          '--no-index',
-          '--',
-          '/dev/null',
-          resolve(path, file),
-        ]));
+      patch = await git(path, args, remaining);
     } catch (error) {
-      const out = (error as { stdout?: string }).stdout;
-      if (out) diff += '\n' + out;
-      else throw error;
+      const failure = error as { code?: string | number; stdout?: string };
+      if (failure.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return summary();
+      // --no-index exits 1 when it successfully produces a patch.
+      if (failure.code !== 1 || !args.includes('--no-index')) throw error;
+      patch = failure.stdout?.trimEnd() ?? '';
     }
+    patches.push(patch);
+    remaining -= Buffer.byteLength(patch);
   }
-  return diff;
+  return patches.filter(Boolean).join('\n');
 }

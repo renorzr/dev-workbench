@@ -2062,14 +2062,11 @@ export class Scheduler {
         throw new DomainError('RESULT_UNAVAILABLE', '工作区已回收，历史成果暂不可用');
       return {
         workspace,
-        diff: await git(this.projectManager.get(ticket.projectId).repositoryPath, [
-          'diff',
-          '--no-ext-diff',
-          '--no-textconv',
+        diff: await workspaceDiff(
+          this.projectManager.get(ticket.projectId).repositoryPath,
           workspace.baseCommit,
           result.commit,
-          '--',
-        ]),
+        ),
         ticketId: ticket.id,
         source: 'FIXED_RESULT',
         resultId: result.id,

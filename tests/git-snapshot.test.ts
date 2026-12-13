@@ -3,7 +3,12 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { git, gitSnapshot, sameSnapshot } from '../apps/server/src/infrastructure/git.js';
+import {
+  git,
+  gitSnapshot,
+  sameSnapshot,
+  workspaceDiff,
+} from '../apps/server/src/infrastructure/git.js';
 import { repo } from './helpers.js';
 
 it('compares historical patches to streaming snapshots and detects content changes', async () => {
@@ -39,3 +44,22 @@ it('captures a staged binary patch larger than the Git command buffer', async ()
     await rm(root, { recursive: true, force: true });
   }
 }, 15000);
+
+it('returns a file summary for an oversized recovery Diff, including untracked files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'wb-diff-preview-'));
+  try {
+    const path = await repo(root);
+    const head = await git(path, ['rev-parse', 'HEAD']);
+    await writeFile(join(path, 'README.md'), 'x'.repeat(300_000));
+    await writeFile(join(path, 'new.txt'), 'untracked');
+    expect(await workspaceDiff(path, head)).toContain('M\tREADME.md\n?\t"new.txt"');
+    await writeFile(join(path, 'README.md'), 'short text\n');
+    const diff = await workspaceDiff(path, head);
+    expect(diff).toContain('+short text');
+    expect(diff).toContain('+untracked');
+    await writeFile(join(path, 'new.txt'), 'x'.repeat(300_000));
+    expect(await workspaceDiff(path, head)).toContain('差异超过页面展示上限');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
