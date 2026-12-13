@@ -433,6 +433,13 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
       .parse(request.body);
     return w.tasks.requestChanges(param(request, 'id'), body.feedback, body.testScope);
   });
+  app.post('/api/tickets/:id/withdraw-changes', async (request) => {
+    const body = z
+      .object({ feedbackId: z.string().min(1) })
+      .strict()
+      .parse(request.body);
+    return w.tasks.withdrawChanges(param(request, 'id'), body.feedbackId);
+  });
   app.post('/api/tickets/:id/analyze', async (request) => {
     const ticket = w.tasks.ticket(param(request, 'id'));
     if (

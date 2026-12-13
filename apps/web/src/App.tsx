@@ -1822,6 +1822,40 @@ function TicketDetail({
   const canRevise = ['AWAITING_APPROVAL', 'REVIEW', 'PLAN_READY', 'QUEUED', 'FAILED'].includes(
     ticket.status,
   );
+  const [withdrawFeedbackId, setWithdrawFeedbackId] = useState<string | null>(null);
+  const [withdrawing, setWithdrawing] = useState(false);
+  useEffect(() => setWithdrawFeedbackId(null), [ticket.id]);
+  const latestFeedback = discussion.findLast(
+    (entry) => entry.kind === 'CHANGES_REQUESTED' && entry.status !== 'WITHDRAWN',
+  );
+  const canWithdraw =
+    !!ticket.currentResultId &&
+    [
+      'CHANGES_REQUESTED',
+      'AWAITING_APPROVAL',
+      'PLAN_READY',
+      'APPROVED',
+      'QUEUED',
+      'PAUSED',
+      'FAILED',
+    ].includes(ticket.status);
+  const withdraw = async (feedbackId: string) => {
+    setWithdrawing(true);
+    try {
+      await execute(async () => {
+        await api(`/api/tickets/${ticket.id}/withdraw-changes`, 'POST', { feedbackId });
+        setWithdrawFeedbackId(null);
+        const [nextDiscussion, nextPlans] = await Promise.all([
+          api<TicketDiscussionEntry[]>(`/api/tickets/${ticket.id}/discussion`),
+          api<Plan[]>(`/api/tickets/${ticket.id}/plans`),
+        ]);
+        setDiscussion(nextDiscussion);
+        setPlans(nextPlans);
+      }, '修改意见已撤销，已恢复待验收');
+    } finally {
+      setWithdrawing(false);
+    }
+  };
   const post = async (revise: boolean) => {
     if (!feedback.trim() || sending || replyUploading) return;
     setSending(true);
@@ -1847,6 +1881,32 @@ function TicketDetail({
   const date = (value: number) => formatDateTime(value);
   return (
     <section className="full-panel issue-detail">
+      {withdrawFeedbackId && (
+        <Modal
+          title="撤销修改意见"
+          close={() => {
+            if (!withdrawing) setWithdrawFeedbackId(null);
+          }}
+        >
+          <p>取消本轮返修并恢复上一次交付为待验收。工作区里的修改会保留。</p>
+          <div className="modal-actions">
+            <button
+              className="button"
+              disabled={withdrawing}
+              onClick={() => setWithdrawFeedbackId(null)}
+            >
+              取消
+            </button>
+            <button
+              className="button primary"
+              disabled={withdrawing}
+              onClick={() => void withdraw(withdrawFeedbackId)}
+            >
+              确认撤销
+            </button>
+          </div>
+        </Modal>
+      )}
       <button className="back-button" onClick={back}>
         Tickets <ChevronRight size={13} />
         <code>T-{short(ticket.id)}</code>
@@ -1953,7 +2013,9 @@ function TicketDetail({
                         entry.kind === 'PLAN'
                           ? `方案回复 · v${entry.planVersion}`
                           : entry.kind === 'CHANGES_REQUESTED'
-                            ? '修改意见'
+                            ? entry.status === 'WITHDRAWN'
+                              ? '修改意见 · 已撤销'
+                              : '修改意见'
                             : entry.kind === 'ANSWER'
                               ? '用户答复'
                               : entry.kind === 'EXECUTION'
@@ -1980,6 +2042,15 @@ function TicketDetail({
                         </>
                       ) : (
                         <RenderMarkdown text={entry.body} />
+                      )}
+                      {canWithdraw && entry.id === latestFeedback?.id && (
+                        <button
+                          type="button"
+                          className="text-button"
+                          onClick={() => setWithdrawFeedbackId(entry.id)}
+                        >
+                          撤销修改意见
+                        </button>
                       )}
                       {entry.kind === 'EXECUTION' && (
                         <button className="text-button" onClick={() => setTab('execution')}>
@@ -2409,6 +2480,8 @@ function Timeline({ events, runs }: { events: Snapshot['events']; runs: Run[] })
   const titles: Record<string, string> = {
     'ticket.created': '创建 Ticket',
     'ticket.changes_requested': '用户提交修改意见',
+    'ticket.revision_withdrawn': '用户撤销修改意见',
+    'ticket.changes_withdrawn': '已撤销的修改意见',
     'ticket.comment': '用户发表评论',
     'ticket.acceptance_queued': '验收提交已排队',
     'ticket.acceptance_failed': '验收提交失败',

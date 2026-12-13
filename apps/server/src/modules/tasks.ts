@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 import {
   tickets,
@@ -12,10 +13,14 @@ import {
   runs,
   deployments,
   ticketAcceptances,
+  ticketResults,
+  locks,
+  projectClaims,
   type Db,
 } from '@workbench/database';
 import {
   ticketInput,
+  testScopes,
   appendAttachments,
   ticketDraftInput,
   actionInput,
@@ -575,10 +580,249 @@ export class Tasks {
         .set({ status: 'CHANGES_REQUESTED', testScope, updatedAt: Date.now() })
         .where(eq(tickets.id, ticketId))
         .run();
-      emit(tx, ticket.projectId, 'ticket.changes_requested', { ticketId, feedback, testScope });
+      emit(tx, ticket.projectId, 'ticket.changes_requested', {
+        ticketId,
+        feedback,
+        testScope,
+        ...(ticket.status === 'REVIEW' && ticket.currentResultId
+          ? {
+              reviewResultId: ticket.currentResultId,
+              reviewPlanId: ticket.currentPlanId,
+              reviewTestScope: ticket.testScope,
+            }
+          : {}),
+      });
     });
     this.onTicketCreated?.(ticketId);
     return this.ticket(ticketId);
+  }
+  withdrawChanges(ticketId: string, feedbackId: string) {
+    return this.db.transaction(
+      (tx) => {
+        const tasks = new Tasks(tx);
+        const ticket = tasks.ticket(ticketId);
+        const feedback = requireValue(
+          tx
+            .select()
+            .from(events)
+            .where(
+              and(
+                eq(events.id, feedbackId),
+                eq(events.projectId, ticket.projectId),
+                sql`json_extract(${events.payload}, '$.ticketId') = ${ticketId}`,
+              ),
+            )
+            .get(),
+          '修改意见',
+        );
+        if (feedback.type === 'ticket.changes_withdrawn') {
+          if (
+            ticket.status === 'REVIEW' &&
+            feedback.payload.withdrawnResultId === ticket.currentResultId
+          )
+            return ticket;
+          throw new DomainError('REVISION_CHANGED', '修改意见已撤销，请刷新查看当前成果');
+        }
+
+        const result =
+          ticket.currentResultId &&
+          tx
+            .select()
+            .from(ticketResults)
+            .where(
+              and(
+                eq(ticketResults.id, ticket.currentResultId),
+                eq(ticketResults.ticketId, ticketId),
+              ),
+            )
+            .get();
+        if (
+          !result ||
+          ticket.purpose !== 'DEVELOPMENT' ||
+          ![
+            'CHANGES_REQUESTED',
+            'ANALYZING',
+            'AWAITING_APPROVAL',
+            'PLAN_READY',
+            'APPROVED',
+            'QUEUED',
+            'PAUSED',
+            'FAILED',
+            'BLOCKED',
+            'IN_PROGRESS',
+          ].includes(ticket.status)
+        )
+          throw new DomainError('REVISION_UNAVAILABLE', '当前没有可撤销的返修或可恢复的验收成果');
+
+        const revision = tx
+          .select()
+          .from(events)
+          .where(
+            and(
+              eq(events.projectId, ticket.projectId),
+              eq(events.type, 'ticket.changes_requested'),
+              sql`json_extract(${events.payload}, '$.ticketId') = ${ticketId}`,
+              sql`${events.createdAt} >= ${result.createdAt}`,
+            ),
+          )
+          .orderBy(desc(events.createdAt), desc(sql`${events}.rowid`))
+          .all();
+        if (
+          revision[0]?.id !== feedbackId ||
+          revision.some(
+            ({ payload }) => payload.reviewResultId && payload.reviewResultId !== result.id,
+          )
+        )
+          throw new DomainError('REVISION_CHANGED', '修改意见或固定成果已变化，请刷新后重试');
+
+        const feedbackStart = revision.at(-1)!.createdAt;
+        const revisionJobs = tx
+          .select()
+          .from(jobs)
+          .where(
+            and(
+              eq(jobs.jobType, 'TICKET'),
+              eq(jobs.targetId, ticketId),
+              sql`${jobs.createdAt} >= ${feedbackStart}`,
+              inArray(jobs.status, [
+                'PENDING',
+                'CLAIMED',
+                'RUNNING',
+                'PAUSED',
+                'BLOCKED',
+                'FAILED',
+                'INTERRUPTING',
+              ]),
+            ),
+          )
+          .all();
+        const active = tx
+          .select()
+          .from(jobs)
+          .where(eq(jobs.activeKey, `TICKET:${ticketId}`))
+          .get();
+        if (
+          (active && !revisionJobs.some((job) => job.id === active.id)) ||
+          revisionJobs.some(
+            (job) =>
+              !['PENDING', 'PAUSED', 'FAILED'].includes(job.status) ||
+              tx.select().from(projectClaims).where(eq(projectClaims.jobId, job.id)).get() ||
+              tx.select().from(locks).where(eq(locks.holderJobId, job.id)).get(),
+          )
+        )
+          throw new DomainError('JOB_ACTIVE', '请先暂停返修，确认停止后再撤销');
+        if (
+          tx
+            .select()
+            .from(runs)
+            .where(
+              and(
+                eq(runs.ticketId, ticketId),
+                inArray(runs.status, [
+                  'STARTING',
+                  'RUNNING',
+                  'WAITING_USER',
+                  'DEPLOYING',
+                  'INTERRUPTING',
+                ]),
+              ),
+            )
+            .get()
+        )
+          throw new DomainError('REVISION_RUNNING', '请等待方案分析结束或暂停正在执行的返修');
+        if (
+          tx
+            .select()
+            .from(ticketAcceptances)
+            .where(
+              and(
+                eq(ticketAcceptances.ticketId, ticketId),
+                inArray(ticketAcceptances.status, ['PENDING', 'REGISTERING']),
+              ),
+            )
+            .get()
+        )
+          throw new DomainError('ACCEPTANCE_BUSY', '正在处理验收确认，请稍后重试');
+
+        const baseline = revision.find(
+          ({ payload }) => payload.reviewResultId === result.id,
+        )?.payload;
+        const producer = tx.select().from(runs).where(eq(runs.id, result.runId)).get();
+        const baselinePlanId =
+          typeof baseline?.reviewPlanId === 'string' ? baseline.reviewPlanId : producer?.planId;
+        const plan =
+          (baselinePlanId &&
+            tx
+              .select()
+              .from(plans)
+              .where(and(eq(plans.id, baselinePlanId), eq(plans.ticketId, ticketId)))
+              .get()) ||
+          tx
+            .select({ id: plans.id })
+            .from(plans)
+            .innerJoin(approvals, eq(approvals.planId, plans.id))
+            .where(
+              and(eq(plans.ticketId, ticketId), sql`${plans.createdAt} <= ${result.createdAt}`),
+            )
+            .orderBy(desc(plans.version))
+            .get();
+        if (!plan) throw new DomainError('REVISION_BASELINE_MISSING', '找不到上一次交付对应的方案');
+        const savedScope =
+          baseline?.reviewTestScope ??
+          (producer?.resumeContext?.testPolicy as { scope?: unknown } | undefined)?.scope;
+        const testScope = z.enum(testScopes).safeParse(savedScope);
+
+        // The normal cancellation events and task state changes remain in the same transaction.
+        for (const job of revisionJobs) tasks.cancelPending(job.id);
+        const now = Date.now();
+        if (ticket.currentPlanId && ticket.currentPlanId !== plan.id)
+          tx.update(plans)
+            .set({ status: 'REJECTED', updatedAt: now })
+            .where(eq(plans.id, ticket.currentPlanId))
+            .run();
+        tx.update(plans)
+          .set({ status: 'APPROVED', updatedAt: now })
+          .where(eq(plans.id, plan.id))
+          .run();
+        tx.update(events)
+          .set({
+            type: 'ticket.changes_withdrawn',
+            updatedAt: now,
+            payload: sql`json_set(${events.payload}, '$.withdrawnResultId', ${result.id})`,
+          })
+          .where(
+            inArray(
+              events.id,
+              revision.map(({ id }) => id),
+            ),
+          )
+          .run();
+        tx.update(tickets)
+          .set({
+            status: 'REVIEW',
+            currentPlanId: plan.id,
+            pendingQuestion: null,
+            testScope: testScope.success ? testScope.data : ticket.testScope,
+            updatedAt: now,
+          })
+          .where(eq(tickets.id, ticketId))
+          .run();
+        emit(tx, ticket.projectId, 'ticket.revision_withdrawn', {
+          ticketId,
+          feedbackId,
+          resultId: result.id,
+          planId: plan.id,
+          cancelledJobIds: revisionJobs.map(({ id }) => id),
+        });
+        emit(tx, ticket.projectId, 'ticket.updated', {
+          ticketId,
+          status: 'REVIEW',
+          planId: plan.id,
+        });
+        return tasks.ticket(ticketId);
+      },
+      { behavior: 'immediate' },
+    );
   }
   createAction(projectId: string, input: unknown) {
     const parsed = actionInput.parse(input);

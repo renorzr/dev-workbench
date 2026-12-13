@@ -1133,7 +1133,7 @@ export class Agents {
       .then(async () => {
         if (this.closing) return;
         const current = this.tasks.ticket(ticketId);
-        if (['CANCELLED', 'DONE'].includes(current.status)) return;
+        if (['CANCELLED', 'DONE', 'REVIEW'].includes(current.status)) return;
         const project = this.projects.get(ticket.projectId);
         const dependencyState = new Dependencies(this.db).state(ticketId);
         const dependencyContext = Object.entries(dependencyState.inputs).map(([key, value]) => {
@@ -1168,7 +1168,7 @@ export class Agents {
           outputSchema: z.toJSONSchema(planContentSchema),
           prompt: `你是只读 Monitor。分析当前仓库并为以下 Ticket 生成具体可执行的方案。不可修改文件，不可自行开发或审批，不创建子 Agent。若有用户修改意见，在 summary 中先简短回应具体意见以及本次如何调整，再给出修订方案；回复会展示在 Ticket 讨论中。最终严格输出 JSON，含 summary、steps(string[])、risks(string[])、affectedFiles(string[])。\nTicket ${ticketId}\n本轮回归范围为 ${current.testScope}。按此范围规划验证，NONE 不回归，MINIMAL 只做直接冒烟，TARGETED 只测影响范围，FULL 全量。不得默认追加全量或重复长流程。保留用户明确的验收标准，超范围检查单列建议。\n标题：${current.title}\n需求：${current.description}\n依赖状态：${JSON.stringify(dependencyState)}\n上游不可变成果：${JSON.stringify(dependencyContext)}。用 git show <commit>:<path> 读取这些实际版本，不要只根据默认分支猜测已实现内容。依赖未就绪时只能形成初步方案，不能声称可以开发。\n历史反馈与讨论：${JSON.stringify(history.reverse().map((e) => ({ type: e.type, ...e.payload })))}${ticketAnswerContext(this.db, ticketId)}`,
         });
-        if (this.tasks.ticket(ticketId).status === 'CANCELLED') return;
+        if (['CANCELLED', 'DONE', 'REVIEW'].includes(this.tasks.ticket(ticketId).status)) return;
         if (result.status !== 'completed')
           throw new Error(result.error ? JSON.stringify(result.error) : 'Monitor 未完成分析');
         const text = result.text.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '');
@@ -1177,7 +1177,7 @@ export class Agents {
         this.tasks.savePlan(ticketId, plan, dependencyState.ready ? dependencyState.inputs : null);
       })
       .catch((error) => {
-        if (this.tasks.ticket(ticketId).status !== 'CANCELLED') {
+        if (!['CANCELLED', 'DONE', 'REVIEW'].includes(this.tasks.ticket(ticketId).status)) {
           this.db
             .update(tickets)
             .set({ status: 'BLOCKED', updatedAt: Date.now() })

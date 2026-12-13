@@ -27,7 +27,12 @@ export function ticketDiscussion(db: Db, ticketId: string): TicketDiscussionEntr
       and(
         eq(events.projectId, ticket.projectId),
         sql`json_extract(${events.payload}, '$.ticketId') = ${ticketId}`,
-        inArray(events.type, ['ticket.comment', 'ticket.changes_requested', 'ticket.answered']),
+        inArray(events.type, [
+          'ticket.comment',
+          'ticket.changes_requested',
+          'ticket.changes_withdrawn',
+          'ticket.answered',
+        ]),
       ),
     )
     .orderBy(asc(events.createdAt))
@@ -36,7 +41,7 @@ export function ticketDiscussion(db: Db, ticketId: string): TicketDiscussionEntr
     const body =
       event.type === 'ticket.answered'
         ? `**问题**\n\n${String(event.payload.question ?? '')}\n\n**答复**\n\n${String(event.payload.answer ?? '')}`
-        : event.type === 'ticket.changes_requested'
+        : event.type === 'ticket.changes_requested' || event.type === 'ticket.changes_withdrawn'
           ? event.payload.feedback
           : event.payload.body;
     if (typeof body === 'string' && body.trim())
@@ -46,10 +51,11 @@ export function ticketDiscussion(db: Db, ticketId: string): TicketDiscussionEntr
         kind:
           event.type === 'ticket.answered'
             ? 'ANSWER'
-            : event.type === 'ticket.changes_requested'
+            : event.type === 'ticket.changes_requested' || event.type === 'ticket.changes_withdrawn'
               ? 'CHANGES_REQUESTED'
               : 'COMMENT',
         body,
+        ...(event.type === 'ticket.changes_withdrawn' ? { status: 'WITHDRAWN' } : {}),
         createdAt: event.createdAt,
         ...(typeof event.payload.runId === 'string' ? { runId: event.payload.runId } : {}),
       });
