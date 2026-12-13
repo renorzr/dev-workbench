@@ -240,7 +240,7 @@ it('serializes acceptance with a short in-flight backfill Git operation instead 
   }
 });
 
-it('returns a retryable failure during resource maintenance instead of silently leaving confirmation queued', async () => {
+it('keeps confirmation queued during resource maintenance and completes it without a second click', async () => {
   const f = await fixture();
   const { resourceCleanupClaims } = await import('@workbench/database');
   try {
@@ -249,21 +249,17 @@ it('returns a retryable failure during resource maintenance instead of silently 
       .insert(resourceCleanupClaims)
       .values({ projectId: f.project.id, startedAt: Date.now() })
       .run();
-    await expect(f.w.acceptances.complete(a.id, a.currentResultId!, null)).rejects.toThrow(
-      '资源维护',
-    );
-    const failed = f.store.db.select().from(ticketAcceptances).get()!;
-    expect(failed.status).toBe('FAILED');
-    expect(
-      f.w.snapshot(f.project.id).events.filter((e) => e.type === 'ticket.acceptance_failed'),
-    ).toHaveLength(1);
+    const pending = await f.w.acceptances.complete(a.id, a.currentResultId!, null);
+    expect(pending.status).toBe('PENDING');
+    expect(f.w.tasks.ticket(a.id).status).toBe('REVIEW');
     f.store.db
       .delete(resourceCleanupClaims)
       .where(eq(resourceCleanupClaims.projectId, f.project.id))
       .run();
-    expect((await f.w.acceptances.complete(a.id, a.currentResultId!, null)).status).toBe(
-      'COMPLETED',
-    );
+    await f.w.scheduler.pump(f.project.id);
+    const completed = f.store.db.select().from(ticketAcceptances).get()!;
+    expect(completed).toMatchObject({ id: pending.id, status: 'COMPLETED' });
+    expect(f.w.tasks.ticket(a.id).status).toBe('DONE');
   } finally {
     await f.close();
   }

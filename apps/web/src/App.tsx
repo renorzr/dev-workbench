@@ -1876,7 +1876,7 @@ function TicketDetail({
           execute(
             () =>
               api(`/api/tickets/${ticket.id}`, 'PATCH', { status: 'DONE', resultId, deploymentId }),
-            '验收完成，成果已合入默认分支',
+            '验收确认已提交',
           )
         }
       />

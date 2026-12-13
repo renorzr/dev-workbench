@@ -230,34 +230,11 @@ export class Acceptances {
   ) {
     const requested = await this.request(ticketId, resultId, deploymentId);
     if (requested.status !== 'COMPLETED') await this.process(requested.projectId, requested.id);
-    let current = requireValue(
+    const current = requireValue(
       this.db.select().from(ticketAcceptances).where(eq(ticketAcceptances.id, requested.id)).get(),
     );
-    if (current.status === 'PENDING') {
-      // A cleanup reservation or an unowned durable lock must not leave an
-      // interactive request waiting behind an arbitrary background task.
-      this.db.transaction((tx) => {
-        const error = 'Git 合入或资源维护正在进行，请稍后重试验收';
-        const changed = tx
-          .update(ticketAcceptances)
-          .set({ status: 'FAILED', error, updatedAt: Date.now(), finishedAt: Date.now() })
-          .where(and(eq(ticketAcceptances.id, current.id), eq(ticketAcceptances.status, 'PENDING')))
-          .run();
-        if (changed.changes)
-          emit(tx, current.projectId, 'ticket.acceptance_failed', {
-            ticketId: current.ticketId,
-            acceptanceId: current.id,
-            error,
-          });
-      });
-      current = requireValue(
-        this.db.select().from(ticketAcceptances).where(eq(ticketAcceptances.id, current.id)).get(),
-      );
-    }
     if (current.status === 'FAILED')
       throw new DomainError('ACCEPTANCE_FAILED', current.error ?? '验收未完成');
-    if (current.status !== 'COMPLETED')
-      throw new DomainError('ACCEPTANCE_BUSY', 'Git 合入仍在处理，请稍后查看验收结果');
     return current;
   }
 

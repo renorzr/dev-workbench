@@ -336,7 +336,7 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
       if (body.executionAuthorization)
         throw new DomainError('INVALID_REQUEST', '验收与开发授权请分别操作', 400);
       const acceptance = await w.acceptances.complete(ticket.id, body.resultId, body.deploymentId);
-      reply.code(200);
+      reply.code(acceptance.status === 'COMPLETED' ? 200 : 202);
       return { ...w.tasks.ticket(ticket.id), acceptance };
     }
     if (body.executionAuthorization) {

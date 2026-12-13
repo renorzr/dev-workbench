@@ -83,6 +83,7 @@ export function TicketAcceptance({
   const submit = async () => {
     if (sending || !detail?.resultId) return;
     setSending(true);
+    setError('');
     try {
       await accept(
         detail.resultId,
@@ -174,7 +175,7 @@ export function TicketAcceptance({
       )}
       {record?.status === 'PENDING' && (
         <p role="status">
-          正在准备已确认成果的 Git 合入，无需等待其他工作区的开发、测试或构建结束。
+          已确认验收。当前 Git 操作或资源维护结束后，工作台会自动合入。
         </p>
       )}
       {record?.status === 'REGISTERING' && <p role="status">程序正在将固定成果合入默认分支…</p>}
