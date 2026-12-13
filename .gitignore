@@ -1,0 +1,17 @@
+node_modules/
+dist/
+data/
+workspaces/
+runtimes/
+logs/
+artifacts/
+published/
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+playwright-report/
+test-results/
+coverage/
+.cache/
+.DS_Store

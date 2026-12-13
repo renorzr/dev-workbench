@@ -1,0 +1,1 @@
+ALTER TABLE `actions` ADD `deployment_only` integer DEFAULT false NOT NULL;

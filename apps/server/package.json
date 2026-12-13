@@ -1,0 +1,12 @@
+{
+  "name": "@workbench/server",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@workbench/shared": "workspace:*",
+    "@workbench/database": "workspace:*",
+    "@workbench/core": "workspace:*",
+    "@workbench/runtime-adapter": "workspace:*"
+  },
+  "license": "MPL-2.0"
+}

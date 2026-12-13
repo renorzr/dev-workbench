@@ -1,0 +1,2 @@
+DROP INDEX `integration_result`;--> statement-breakpoint
+CREATE UNIQUE INDEX `integration_active_result` ON `ticket_integrations` (`ticket_id`,`result_id`) WHERE "ticket_integrations"."status" IN ('PENDING', 'RUNNING');

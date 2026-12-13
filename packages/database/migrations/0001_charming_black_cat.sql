@@ -1,0 +1,1 @@
+ALTER TABLE `messages` ADD `ticket_draft` text;

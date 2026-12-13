@@ -1,0 +1,106 @@
+import { test, expect, type Page } from '@playwright/test';
+import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { repo } from '../helpers.js';
+let root: string;
+test.beforeAll(async () => {
+  root = await mkdtemp(join(tmpdir(), 'ticket-pause-browser-'));
+  await mkdir('artifacts/browser', { recursive: true });
+});
+test.afterAll(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+async function setup(page: Page, name: string) {
+  const path = await repo(root, name);
+  const project = await (
+    await page.request.post('/api/projects', {
+      data: { name, repositoryPath: path, deploymentMode: 'NONE' },
+    })
+  ).json();
+  const create = async (title: string) =>
+    await (
+      await page.request.post(`/api/projects/${project.id}/tickets`, {
+        data: { title, description: title, executionAuthorization: 'AUTHORIZED' },
+      })
+    ).json();
+  const ticket = await create('WAIT_ONCE original developer');
+  await page.goto(`/projects/${project.id}/tickets/${ticket.id}`);
+  const header = page.locator('.ticket-development-actions');
+  await expect(header.getByRole('button', { name: '暂停开发', exact: true })).toBeVisible();
+  return { project, ticket, create, header };
+}
+async function pause(page: Page, header: ReturnType<Page['locator']>) {
+  await header.getByRole('button', { name: '暂停开发', exact: true }).click();
+  await expect(header.getByRole('button', { name: '继续开发', exact: true })).toBeVisible();
+  await expect(page.locator('.issue-meta').getByText('已暂停', { exact: true })).toBeVisible();
+}
+test('pauses from the Ticket header, preserves state across reload, and continues the original Job', async ({
+  page,
+}) => {
+  const f = await setup(page, 'Pause and continue');
+  await pause(page, f.header);
+  const before = await (await page.request.get(`/api/projects/${f.project.id}/snapshot`)).json();
+  const original = before.jobs.find((j: { targetId: string }) => j.targetId === f.ticket.id);
+  const workspace = before.workspaces.find((w: { ticketId: string }) => w.ticketId === f.ticket.id);
+  expect(
+    (await (await page.request.get(`/api/tickets/${f.ticket.id}`)).json()).executionAuthorization,
+  ).toBe('AUTHORIZED');
+  await page.reload();
+  await expect(f.header.getByRole('button', { name: '继续开发', exact: true })).toBeVisible();
+  await page.screenshot({ path: 'artifacts/browser/ticket-paused.png', fullPage: true });
+  await f.header.getByRole('button', { name: '继续开发', exact: true }).click();
+  await expect(page.locator('.issue-meta').getByText('待验收', { exact: true })).toBeVisible();
+  const after = await (await page.request.get(`/api/projects/${f.project.id}/snapshot`)).json();
+  expect(after.jobs.filter((j: { targetId: string }) => j.targetId === f.ticket.id)).toHaveLength(
+    1,
+  );
+  expect(after.jobs.find((j: { targetId: string }) => j.targetId === f.ticket.id).id).toBe(
+    original.id,
+  );
+  expect(after.workspaces.find((w: { ticketId: string }) => w.ticketId === f.ticket.id).id).toBe(
+    workspace.id,
+  );
+});
+test('requires Diff review only after source changes and supports the confirmation on mobile', async ({
+  page,
+}) => {
+  const f = await setup(page, 'Changed paused source');
+  await pause(page, f.header);
+  const source = await (await page.request.get(`/api/tickets/${f.ticket.id}/diff`)).json();
+  await writeFile(
+    join(source.workspace.path, 'later-user-change.txt'),
+    'preserve this paused edit',
+  );
+  await f.header.getByRole('button', { name: '继续开发', exact: true }).click();
+  const modal = page.getByRole('dialog', { name: '核对后继续开发' });
+  await expect(modal).toContainText('later-user-change.txt');
+  await expect(modal.getByRole('button', { name: '确认并继续开发' })).toBeDisabled();
+  expect((await (await page.request.get(`/api/tickets/${f.ticket.id}`)).json()).status).toBe(
+    'PAUSED',
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({
+    path: 'artifacts/browser/ticket-pause-review-mobile.png',
+    fullPage: true,
+  });
+  await modal.getByRole('checkbox', { name: '已核对 Diff，允许从当前工作区继续' }).check();
+  await modal.getByRole('button', { name: '确认并继续开发' }).click();
+  await expect(page.locator('.issue-meta').getByText('待验收', { exact: true })).toBeVisible();
+});
+test('pauses queued development and requeues it without interrupting the current developer', async ({
+  page,
+}) => {
+  const f = await setup(page, 'Queued pause');
+  const next = await f.create('queued second feature');
+  await page.goto(`/projects/${f.project.id}/tickets/${next.id}`);
+  await expect(page.locator('.issue-meta').getByText('已排队', { exact: true })).toBeVisible();
+  await pause(page, f.header);
+  await f.header.getByRole('button', { name: '继续开发', exact: true }).click();
+  await expect(page.locator('.issue-meta').getByText('已排队', { exact: true })).toBeVisible();
+  expect((await (await page.request.get(`/api/tickets/${f.ticket.id}`)).json()).status).toBe(
+    'IN_PROGRESS',
+  );
+  await page.request.post(`/api/tickets/${f.ticket.id}/cancel`, { data: {} });
+});

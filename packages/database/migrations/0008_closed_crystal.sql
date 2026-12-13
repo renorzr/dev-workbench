@@ -1,0 +1,1 @@
+ALTER TABLE `projects` ADD `cleanup_requested_at` integer;

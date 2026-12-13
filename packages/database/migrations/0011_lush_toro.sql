@@ -1,0 +1,1 @@
+ALTER TABLE `actions` ADD `reviewed_workspace` text;

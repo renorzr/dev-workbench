@@ -1,0 +1,252 @@
+import { useEffect, useState } from 'react';
+import { ExternalLink, RefreshCw } from 'lucide-react';
+import type { Project, Ticket, DeploymentReview } from '@workbench/shared';
+import { api } from './api';
+import { formatDateTime } from './time';
+import { SwitchTicketDeployment, DeploymentStateBadge } from './DeploymentReview';
+type Deployment = {
+  id: string;
+  resultId: string | null;
+  ticketId: string;
+  runId: string;
+  status: string;
+  phase: string;
+  url: string | null;
+  error: string | null;
+  createdAt: number;
+  configHash: string | null;
+  sourceHash: string | null;
+  jobId: string;
+  jobStatus: string;
+  artifactStatus: string;
+  artifactCleanedAt: number | null;
+  config?: { artifactExecution?: boolean } | null;
+  executionContract?: { artifactExecution?: boolean } | null;
+};
+const phases: Record<string, string> = {
+  CONFIGURING: '检查配置',
+  BUILDING: '构建中',
+  PUBLISHING: '部署中',
+  VERIFYING: '验证中',
+  ROLLING_BACK: '回退中',
+  READY: '可验收',
+};
+export function DeploymentPanel({
+  project,
+  ticket,
+  onReady,
+  workspaceActive = true,
+  deploymentReview,
+}: {
+  project: Project;
+  ticket: Ticket;
+  onReady: (ready: boolean) => void;
+  workspaceActive?: boolean;
+  deploymentReview: DeploymentReview | null;
+}) {
+  const [records, setRecords] = useState<Deployment[]>([]);
+  const [error, setError] = useState('');
+  const [requesting, setRequesting] = useState(false);
+  const [configuration, setConfiguration] = useState<{
+    valid: boolean;
+    error: string | null;
+  } | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function load() {
+      try {
+        const [list, config] = await Promise.all([
+          api<Deployment[]>(`/api/tickets/${ticket.id}/deployments`, 'GET', undefined, {
+            signal: controller.signal,
+          }),
+          api<{ valid: boolean; error: string | null }>(
+            ticket.currentResultId
+              ? `/api/tickets/${ticket.id}/deployment-config`
+              : `/api/projects/${project.id}/deployment-config`,
+            'GET',
+            undefined,
+            { signal: controller.signal },
+          ),
+        ]);
+        if (!disposed) {
+          setRecords(list);
+          setConfiguration(config);
+          setError('');
+        }
+      } catch (e) {
+        if (!disposed) setError(e instanceof Error ? e.message : '部署记录加载失败');
+      } finally {
+        if (!disposed) timer = setTimeout(() => void load(), 2000);
+      }
+    }
+    void load();
+    return () => {
+      disposed = true;
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [ticket.id, ticket.currentResultId, project.id]);
+  const ticketRecords = records.filter((d) => d.ticketId === ticket.id);
+  const candidate = deploymentReview?.candidates.find((t) => t.ticketId === ticket.id);
+  const current = ticketRecords.find(
+    (d) => d.id === project.currentDeploymentId && d.status === 'READY',
+  );
+  const currentResultMatches = !!current && current.resultId === (ticket.currentResultId ?? null);
+  const latest = ticketRecords.at(0);
+  const reviewUrl = current?.url ? new URL(current.url) : null;
+  reviewUrl?.searchParams.set('workbenchDeployment', current!.id);
+  const running =
+    !!candidate?.pending ||
+    latest?.status === 'RUNNING' ||
+    ['PENDING', 'CLAIMED', 'RUNNING', 'INTERRUPTING'].includes(latest?.jobStatus ?? '');
+  useEffect(() => {
+    onReady(project.deploymentMode === 'NONE' || currentResultMatches);
+  }, [project.deploymentMode, currentResultMatches, current?.id, onReady]);
+  const deploy = async () => {
+    setRequesting(true);
+    setError('');
+    try {
+      if (latest?.status === 'INTERRUPTED' && ['PAUSED', 'BLOCKED'].includes(latest.jobStatus))
+        await api(`/api/projects/${project.id}/jobs/${latest.jobId}/resume`, 'POST', {});
+      else await api(`/api/tickets/${ticket.id}/deploy`, 'POST', {});
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '部署入队失败');
+    } finally {
+      setRequesting(false);
+    }
+  };
+  const restore = async (deploymentId: string) => {
+    setRequesting(true);
+    setError('');
+    try {
+      await api(`/api/deployments/${deploymentId}/activate`, 'POST', {});
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '历史产物部署失败');
+    } finally {
+      setRequesting(false);
+    }
+  };
+  if (project.deploymentMode === 'NONE' && !records.length) return null;
+  return (
+    <section className="deployment-panel" aria-label="本地部署">
+      <div className="section-heading">
+        <h3>本地部署</h3>
+        {!(ticket.status === 'REVIEW' && candidate) &&
+          !['CREATED', 'ANALYZING', 'AWAITING_APPROVAL', 'IN_PROGRESS', 'CANCELLED'].includes(
+            ticket.status,
+          ) && (
+            <button
+              className="button"
+              disabled={requesting || running || !workspaceActive}
+              onClick={() => void deploy()}
+            >
+              <RefreshCw size={14} />
+              {running ? '部署进行中' : records.length ? '重新部署此 Ticket' : '部署已有成果'}
+            </button>
+          )}
+      </div>
+      {deploymentReview?.current && (
+        <p className="deployment-owner">
+          站点当前生效：
+          <a href={`/projects/${project.id}/tickets/${deploymentReview.current.ticketId}`}>
+            T-{deploymentReview.current.ticketId.slice(0, 8).toUpperCase()} ·{' '}
+            {deploymentReview.current.ticketTitle}
+          </a>
+          <DeploymentStateBadge
+            review={deploymentReview}
+            ticketId={ticket.id}
+            resultId={ticket.currentResultId}
+          />
+        </p>
+      )}
+      {ticket.status === 'REVIEW' && candidate && candidate.mode !== 'CURRENT' && (
+        <SwitchTicketDeployment candidate={candidate} projectId={project.id} />
+      )}
+      {current && !currentResultMatches && (
+        <p className="amber-text">本站点显示此 Ticket 的历史成果，尚未部署最新待验收版本。</p>
+      )}
+      {current ? (
+        <p>
+          <a className="button primary" href={reviewUrl!.href} target="_blank" rel="noreferrer">
+            <ExternalLink size={14} />
+            {currentResultMatches ? '打开验收页面' : '查看当前历史版本'}
+          </a>
+          <span className="muted">
+            {' '}
+            部署 {current.id.slice(0, 8).toUpperCase()} · {formatDateTime(current.createdAt)}
+          </span>
+        </p>
+      ) : (
+        <p className="muted">
+          {running
+            ? latest?.status === 'RUNNING'
+              ? `正在${phases[latest.phase] ?? '部署'}，验证通过后可验收。`
+              : candidate?.pending?.status === 'PENDING'
+                ? '同步或部署任务已排队，执行后显示部署进度。'
+                : candidate?.pending?.status === 'PAUSED'
+                  ? '同步或部署任务已暂停，可查看任务后继续。'
+                  : candidate?.pending?.status === 'BLOCKED'
+                    ? '同步或部署任务需要处理，请查看任务中的具体原因。'
+                    : '正在准备同步或部署，部署记录生成后显示进度。'
+            : !workspaceActive || latest?.artifactStatus === 'CLEANED'
+              ? '此 Ticket 的部署历史和固定 Git 成果可供查看。'
+              : latest?.status === 'READY'
+                ? '当前验收站点已由其他部署替换，可重新部署此 Ticket 的版本。'
+                : latest?.status === 'INTERRUPTED'
+                  ? '部署已中断，可查看执行记录后恢复部署。'
+                  : '本 Ticket 的验收环境尚未就绪。'}
+        </p>
+      )}
+      {configuration && !configuration.valid && workspaceActive && (
+        <p className="inline-error">
+          部署配置待维护。可在 Assistant 聊天中要求创建或修复 {project.deploymentConfigPath}。
+        </p>
+      )}
+      {error && <p className="inline-error">{error}</p>}
+      {ticketRecords.length > 0 && (
+        <details>
+          <summary>部署记录 · {ticketRecords.length}</summary>
+          {ticketRecords.map((d) => (
+            <div className="deployment-record" key={d.id}>
+              <strong>
+                {d.id.slice(0, 8).toUpperCase()} ·{' '}
+                {d.status === 'READY'
+                  ? '验证通过'
+                  : d.status === 'FAILED'
+                    ? '部署失败'
+                    : d.status === 'BLOCKED'
+                      ? '需核验'
+                      : (phases[d.phase] ?? d.status)}
+              </strong>
+              {d.artifactStatus === 'ACTIVE' &&
+                (workspaceActive ||
+                  (d.executionContract?.artifactExecution ?? d.config?.artifactExecution) ===
+                    true) &&
+                d.status === 'READY' &&
+                d.ticketId === ticket.id &&
+                d.id !== project.currentDeploymentId && (
+                  <button
+                    className="button"
+                    disabled={requesting || running}
+                    onClick={() => void restore(d.id)}
+                  >
+                    部署此历史产物
+                  </button>
+                )}
+              <p className="muted">
+                {formatDateTime(d.createdAt)} · 源码 {d.sourceHash?.slice(0, 10) ?? '未记录'} · 配置{' '}
+                {d.configHash?.slice(0, 10) ?? '未记录'}
+              </p>
+              {d.error && <p className="inline-error">{d.error}</p>}
+              <p className="muted">
+                完整构建、部署与验证日志见“执行与测试”中的 Run {d.runId.slice(0, 8).toUpperCase()}。
+              </p>
+            </div>
+          ))}
+        </details>
+      )}
+    </section>
+  );
+}

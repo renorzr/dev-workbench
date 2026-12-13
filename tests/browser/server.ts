@@ -1,0 +1,151 @@
+import { createApp } from '../../apps/server/src/app.js';
+import { TestRuntime } from '../helpers.js';
+import { rm } from 'node:fs/promises';
+import { resolve } from 'node:path';
+const { app, workbench } = await createApp({
+  webRoot: process.env.E2E_WEB_ROOT,
+  databasePath: ':memory:',
+  runtimeFactory: () =>
+    new TestRuntime(async (options) => {
+      if (
+        options.role === 'DEVELOPER' &&
+        /BROWSER_(?:LIVE|ENDED)_ANSWER/.test(options.prompt) &&
+        !options.prompt.includes('用户已提交的答复')
+      ) {
+        const request = options.onRequest({
+          id: 700,
+          method: 'item/tool/call',
+          params: {
+            tool: 'workbench_ask_user',
+            callId: 'browser-answer',
+            arguments: { question: '使用哪个搜索服务？' },
+          },
+        });
+        if (options.prompt.includes('BROWSER_ENDED_ANSWER')) void request.catch(() => {});
+        else await request;
+      }
+      if (options.role === 'DEVELOPER' && options.prompt.includes('BROWSER_STREAM_LOG')) {
+        const payload = { threadId: 'browser-thread', turnId: 'browser-turn' };
+        for (const command of ['prepare first', 'prepare second'])
+          options.onEvent({
+            method: 'item/completed',
+            params: {
+              ...payload,
+              item: {
+                id: command,
+                type: 'commandExecution',
+                command,
+                status: 'completed',
+                exitCode: 0,
+                aggregatedOutput: 'ready\n',
+              },
+            },
+          });
+        for (const [itemId, text] of [
+          ['preparation-message', 'Preparation complete.'],
+          ['verification-message', 'Continue with live verification.'],
+        ]) {
+          options.onEvent({
+            method: 'item/agentMessage/delta',
+            params: { ...payload, itemId, delta: text },
+          });
+          options.onEvent({
+            method: 'item/completed',
+            params: { ...payload, item: { id: itemId, type: 'agentMessage', text } },
+          });
+        }
+        const item = {
+          id: 'stream-command',
+          type: 'commandExecution',
+          command: 'node --test browser-stream.test.js',
+          cwd: options.cwd,
+          status: 'inProgress',
+        };
+        const initialOutput =
+          'starting browser stream\n' +
+          Array.from({ length: 35 }, (_, i) => `progress ${i + 1}\n`).join('');
+        options.onEvent({ method: 'item/started', params: { ...payload, item } });
+        options.onEvent({
+          method: 'item/commandExecution/outputDelta',
+          params: { ...payload, itemId: item.id, delta: initialOutput },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        options.onEvent({
+          method: 'item/commandExecution/outputDelta',
+          params: { ...payload, itemId: item.id, delta: 'live output without reopening\n' },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 4000));
+        options.onEvent({
+          method: 'item/completed',
+          params: {
+            ...payload,
+            item: {
+              ...item,
+              status: 'completed',
+              exitCode: 0,
+              durationMs: 6500,
+              aggregatedOutput: initialOutput + 'live output without reopening\nfinished stream\n',
+            },
+          },
+        });
+      }
+      if (options.role === 'ASSISTANT' && options.prompt.includes('BROWSER_BATCH'))
+        await options.onRequest({
+          id: 43,
+          method: 'item/tool/call',
+          params: {
+            tool: 'workbench_propose_tickets',
+            callId: 'browser-batch',
+            arguments: {
+              tickets: [
+                {
+                  key: 'A',
+                  title: 'Batch API',
+                  description: 'Implement API with tests.',
+                  dependsOn: [],
+                },
+                {
+                  key: 'B',
+                  title: 'Batch UI',
+                  description: 'Implement UI using the API.',
+                  dependsOn: ['A'],
+                },
+                {
+                  key: 'C',
+                  title: 'Batch tests',
+                  description: 'Verify the complete flow.',
+                  dependsOn: ['A', 'B'],
+                },
+              ],
+            },
+          },
+        });
+      else if (
+        options.role === 'ASSISTANT' &&
+        options.tools?.some((tool) => tool.name === 'workbench_propose_ticket')
+      )
+        await options.onRequest({
+          id: 42,
+          method: 'item/tool/call',
+          params: {
+            tool: 'workbench_propose_ticket',
+            callId: 'browser-draft',
+            arguments: {
+              title: 'Browser proposed Ticket',
+              description: '根据聊天需求修复示例文件，并运行测试验证。',
+            },
+          },
+        });
+    }),
+});
+await app.listen({ host: '127.0.0.1', port: 4321 });
+let stopping = false;
+for (const sig of ['SIGTERM', 'SIGINT'] as const)
+  process.once(sig, async () => {
+    if (stopping) return;
+    stopping = true;
+    const ids = workbench.projects.list().map((p) => p.id);
+    await app.close();
+    for (const id of ids) await rm(resolve('workspaces', id), { recursive: true, force: true });
+    process.exit(0);
+  });

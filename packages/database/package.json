@@ -1,0 +1,7 @@
+{
+  "name": "@workbench/database",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "license": "MPL-2.0"
+}

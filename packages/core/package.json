@@ -1,0 +1,11 @@
+{
+  "name": "@workbench/core",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@workbench/shared": "workspace:*",
+    "@workbench/database": "workspace:*"
+  },
+  "license": "MPL-2.0"
+}

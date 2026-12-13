@@ -1,0 +1,9 @@
+# Permit user namespaces for Workbench and its descendants. Codex still applies
+# each command's configured filesystem, process and network sandbox restrictions.
+# No executable attachment: unrelated host processes keep their current policy.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile dev-workbench-codex flags=(unconfined) {
+  userns,
+}
