@@ -41,6 +41,26 @@ const { app, workbench } = await createApp({
               },
             },
           });
+        options.onEvent({
+          method: 'item/completed',
+          params: {
+            ...payload,
+            item: {
+              id: 'stream-files',
+              type: 'fileChange',
+              status: 'completed',
+              changes: [
+                {
+                  path: 'src/browser-stream.ts',
+                  kind: { type: 'update' },
+                  diff: '--- a/src/browser-stream.ts\n+++ b/src/browser-stream.ts\n@@ -1,2 +1,2 @@\n-old value\n+new value\n unchanged context',
+                },
+                { path: 'src/added.ts', kind: { type: 'add' }, diff: 'new file content' },
+                { path: 'src/deleted.ts', kind: { type: 'delete' }, diff: 'deleted file content' },
+              ],
+            },
+          },
+        });
         for (const [itemId, text] of [
           ['preparation-message', 'Preparation complete.'],
           ['verification-message', 'Continue with live verification.'],
@@ -57,12 +77,15 @@ const { app, workbench } = await createApp({
         const item = {
           id: 'stream-command',
           type: 'commandExecution',
-          command: 'node --test browser-stream.test.js',
+          command:
+            'node --test browser-stream.test.js --test-name-pattern=' + 'long-command-'.repeat(24),
           cwd: options.cwd,
           status: 'inProgress',
         };
         const initialOutput =
           'starting browser stream\n' +
+          'unbroken-output-'.repeat(100) +
+          '\n' +
           Array.from({ length: 35 }, (_, i) => `progress ${i + 1}\n`).join('');
         options.onEvent({ method: 'item/started', params: { ...payload, item } });
         options.onEvent({

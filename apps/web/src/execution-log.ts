@@ -11,6 +11,7 @@ export interface ExecutionActivity {
   exitCode?: number;
   durationMs?: number;
   input?: string;
+  files?: { path: string; kind: string; diff: string }[];
 }
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value)
@@ -97,15 +98,16 @@ export function executionActivities(
               : 'RUNNING';
       } else if (item.type === 'fileChange') {
         const a = ensure(key, 'files', '文件修改', event.createdAt);
-        a.output = Array.isArray(item.changes)
-          ? item.changes
-              .map((change) => {
-                const c = record(change);
-                const k = typeof c.kind === 'string' ? c.kind : string(record(c.kind).type);
-                return `${k ? `[${k}] ` : ''}${string(c.path)}${string(c.diff) ? `\n${string(c.diff)}` : ''}`;
-              })
-              .join('\n\n')
-          : '';
+        a.files = Array.isArray(item.changes)
+          ? item.changes.map((change) => {
+              const c = record(change);
+              const k = typeof c.kind === 'string' ? c.kind : string(record(c.kind).type);
+              return { path: string(c.path), kind: k, diff: string(c.diff) };
+            })
+          : [];
+        a.output = a.files
+          .map((c) => `${c.kind ? `[${c.kind}] ` : ''}${c.path}${c.diff ? `\n${c.diff}` : ''}`)
+          .join('\n\n');
         a.status =
           item.status === 'failed' || item.status === 'declined'
             ? 'FAILED'

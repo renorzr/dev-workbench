@@ -3660,22 +3660,58 @@ label.authorization-option {
 }
 .execution-command-card {
   min-width: 0;
-  max-height: min(560px, 65vh);
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-gutter: stable;
+  overflow: hidden;
   border: 1px solid #2e3b47;
   border-radius: 6px;
   background: #11171d;
 }
-.execution-command-card > .execution-activity {
+.execution-command-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 12px;
+  color: #b9ccdc;
+  font-size: 0.73rem;
+  text-align: left;
+  cursor: pointer;
+}
+.execution-command-summary > svg:last-child {
+  margin-left: auto;
+}
+.execution-command-summary:hover {
+  background: #1b2732;
+}
+.execution-command-history,
+.execution-command-live {
+  min-width: 0;
+  max-height: 420px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  border-top: 1px solid #2e3b47;
+}
+.execution-command-history:empty {
+  display: none;
+}
+.execution-command-live {
+  height: 240px;
+  max-height: 240px;
+  overflow-anchor: none;
+}
+.execution-command-card .execution-activity {
   border: 0;
   border-radius: 0;
   overflow: visible;
   background: transparent;
 }
-.execution-command-card > .execution-activity + .execution-activity {
+.execution-command-card .execution-activity + .execution-activity {
   border-top: 1px solid #2e3b47;
+}
+.execution-command-card .execution-output {
+  max-height: none;
+  overflow: visible;
 }
 .execution-activity > header {
   display: flex;
@@ -3691,33 +3727,13 @@ label.authorization-option {
   color: #7f94a6;
   font-size: 0.62rem;
 }
-.execution-command {
+code.execution-command {
   display: block;
   font-size: 0.73rem;
   padding: 0 12px 12px;
   color: #d0dfeb;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-.execution-command-block {
-  padding: 0 12px 12px;
-}
-.execution-command-block > .execution-command {
-  padding: 0;
-  line-height: 1.7;
-}
-.execution-text-clamped {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
-}
-.execution-text-toggle {
-  margin-top: 5px;
-  padding: 2px 0;
-  color: #a2c8f2;
-  font-size: 0.68rem;
-  cursor: pointer;
 }
 .execution-command-meta {
   display: flex;
@@ -3769,19 +3785,16 @@ label.authorization-option {
   overflow: auto;
   tab-size: 2;
 }
-.execution-command-output {
-  padding: 10px 12px;
-  border-top: 1px solid #25323f;
-  background: #0d1218;
+.execution-diff-addition {
+  color: #a0e8b5;
+  background: #173a2a;
 }
-.execution-command-output > .execution-output {
-  padding: 0;
-  border: 0;
-  max-height: none;
-  overflow: visible;
+.execution-diff-deletion {
+  color: #ffaaa8;
+  background: #45252b;
 }
-.execution-command-output > .execution-text-clamped {
-  overflow: hidden;
+.execution-diff-hunk {
+  color: #9dc8f5;
 }
 .execution-message {
   padding: 0 12px 12px;

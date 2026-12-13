@@ -72,7 +72,11 @@ it('renders file changes, failed tools, commentary and runtime errors while reta
           id: 'files',
           type: 'fileChange',
           status: 'completed',
-          changes: [{ path: 'src/input.ts', kind: { type: 'update' }, diff: '+validate()' }],
+          changes: [
+            { path: 'src/input.ts', kind: { type: 'update' }, diff: '+validate()' },
+            { path: 'src/new.ts', kind: { type: 'add' }, diff: 'new content\n' },
+            { path: 'src/old.ts', kind: 'delete', diff: 'old content\n' },
+          ],
         },
       },
     },
@@ -113,6 +117,11 @@ it('renders file changes, failed tools, commentary and runtime errors while reta
   const activities = executionActivities(trace, 'FAILED');
   expect(activities.map((a) => a.kind)).toEqual(['files', 'tool', 'message', 'error']);
   expect(activities[0]?.output).toContain('[update] src/input.ts\n+validate()');
+  expect(activities[0]?.files).toEqual([
+    { path: 'src/input.ts', kind: 'update', diff: '+validate()' },
+    { path: 'src/new.ts', kind: 'add', diff: 'new content\n' },
+    { path: 'src/old.ts', kind: 'delete', diff: 'old content\n' },
+  ]);
   expect(activities[1]).toMatchObject({
     title: 'question',
     output: 'cannot continue',

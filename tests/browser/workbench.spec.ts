@@ -80,7 +80,11 @@ test('browser registers project, approves a Ticket, inspects Diff, accepts resul
     chronological.map((run) => run.id.slice(0, 8).toUpperCase()),
   );
   const developer = page.locator('.run-card').filter({ hasText: 'DEVELOPER' });
-  await expect(developer.locator('.execution-command-output')).toHaveCount(1);
+  const commandSummary = developer.getByRole('button', { name: '已执行1条命令', exact: true });
+  await expect(commandSummary).toHaveAttribute('aria-expanded', 'false');
+  await expect(developer.locator('.execution-command')).toHaveCount(0);
+  await commandSummary.click();
+  await expect(commandSummary).toHaveAttribute('aria-expanded', 'true');
   await expect(developer.locator('.execution-output')).toBeVisible();
   await expect(developer.getByRole('button', { name: '展开输出', exact: true })).toHaveCount(0);
   expect(
@@ -282,33 +286,76 @@ test('execution logs update in place, recover from a failed fetch and retain his
   );
   await expect(developer.locator(':scope > .markdown')).toHaveCount(0);
   await expect(developer.locator('.run-report-status')).toContainText('等待最终报告');
-  await expect(command.locator('.execution-output')).toHaveClass(/execution-text-clamped/);
-  await expect(developer.locator('.execution-command-card')).toHaveCount(2);
+  const cards = developer.locator('.execution-command-card');
+  const historyCard = cards.first();
+  await expect(cards).toHaveCount(2);
+  const historySummary = historyCard.getByRole('button', { name: '已执行2条命令', exact: true });
+  await expect(historySummary).toHaveAttribute('aria-expanded', 'false');
+  await expect(historyCard.locator('.execution-activity')).toHaveCount(0);
+  await historySummary.click();
+  await expect(historyCard.locator('.execution-activity')).toHaveCount(2);
+  await expect(historyCard).toContainText('prepare first');
+  await historySummary.click();
+  await expect(historyCard.locator('.execution-activity')).toHaveCount(0);
+  const liveCard = cards.last();
+  const liveRegion = liveCard.getByRole('region', { name: '正在执行的命令与输出' });
   await expect(
-    developer.locator('.execution-command-card').first().locator('.execution-activity'),
-  ).toHaveCount(2);
-  await command.getByRole('button', { name: '展开输出', exact: true }).click();
+    liveCard.getByRole('button', { name: '已执行1条命令', exact: true }),
+  ).toHaveAttribute('aria-expanded', 'false');
   await expect(command.locator('.execution-output')).toBeVisible();
-  await expect(command.locator('.execution-output')).not.toHaveClass(/execution-text-clamped/);
+  await expect(developer.getByRole('button', { name: /^(展开|收起)(命令|输出)$/ })).toHaveCount(0);
+  const scrollState = () =>
+    liveRegion.evaluate((element) => ({
+      height: element.getBoundingClientRect().height,
+      overflow: getComputedStyle(element).overflowY,
+      scrollable: element.scrollHeight > element.clientHeight,
+      atBottom: Math.abs(element.scrollHeight - element.clientHeight - element.scrollTop) <= 2,
+      noHorizontalOverflow: element.scrollWidth <= element.clientWidth,
+    }));
+  await expect.poll(scrollState).toMatchObject({
+    height: 240,
+    overflow: 'auto',
+    scrollable: true,
+    atBottom: true,
+    noHorizontalOverflow: true,
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(scrollState)
+    .toMatchObject({ height: 240, atBottom: true, noHorizontalOverflow: true });
   expect(
-    await command.locator('.execution-output').evaluate((output) => ({
-      overflow: getComputedStyle(output).overflowY,
-      fullHeight: output.clientHeight >= output.scrollHeight - 1,
+    await command.locator('.execution-command').evaluate((element) => ({
+      whiteSpace: getComputedStyle(element).whiteSpace,
+      wrap: getComputedStyle(element).overflowWrap,
     })),
-  ).toEqual({ overflow: 'visible', fullHeight: true });
-  expect(
-    await command.evaluate((entry) => {
-      const card = entry.closest('.execution-command-card')!;
-      return (
-        card.clientHeight <= 560 &&
-        card.scrollHeight > card.clientHeight &&
-        getComputedStyle(card).overflowY === 'auto'
-      );
-    }),
-  ).toBe(true);
+  ).toEqual({ whiteSpace: 'pre-wrap', wrap: 'anywhere' });
+  await liveRegion.evaluate((element) => {
+    element.scrollTop = 0;
+  });
   await expect(command).toContainText('live output without reopening');
-  await expect(command.locator('.execution-output')).not.toHaveClass(/execution-text-clamped/);
-  await command.getByRole('button', { name: '收起输出', exact: true }).click();
+  await expect.poll(scrollState).toMatchObject({ height: 240, atBottom: true });
+  await liveCard.screenshot({ path: 'artifacts/browser/command-card-live-mobile.png' });
+  // Opening command history does not hide or duplicate the running command.
+  await liveCard.getByRole('button', { name: '已执行1条命令', exact: true }).click();
+  await expect(liveRegion.locator('code.execution-command')).toHaveCount(1);
+  const fileChanges = developer.locator('.execution-files');
+  await expect(fileChanges).toContainText('src/browser-stream.ts');
+  await expect(fileChanges.locator('.execution-diff-addition')).toHaveText([
+    '+new value\n',
+    'new file content',
+  ]);
+  await expect(fileChanges.locator('.execution-diff-deletion')).toHaveText([
+    '-old value\n',
+    'deleted file content',
+  ]);
+  const colors = await fileChanges.evaluate((element) => ({
+    addition: getComputedStyle(element.querySelector('.execution-diff-addition')!).color,
+    deletion: getComputedStyle(element.querySelector('.execution-diff-deletion')!).color,
+    normal: getComputedStyle(element.querySelector('.execution-output')!).color,
+  }));
+  expect(colors.addition).not.toBe(colors.deletion);
+  expect(colors.addition).not.toBe(colors.normal);
+  expect(colors.deletion).not.toBe(colors.normal);
   let failOnce = true;
   await page.route('**/api/runs/*/logs?*', async (route) => {
     if (failOnce) {
@@ -327,17 +374,26 @@ test('execution logs update in place, recover from a failed fetch and retain his
   await expect(developer.locator('.run-summary')).toHaveText('已执行：测试通过');
   await expect(developer.locator('.run-summary')).not.toContainText('Preparation complete.');
   await expect(developer.locator('.run-report-status')).toHaveCount(0);
-  await expect(command.locator('.execution-output')).toHaveClass(/execution-text-clamped/);
+  await expect(liveCard.getByRole('region', { name: '正在执行的命令与输出' })).toHaveCount(0);
+  await expect(liveCard.locator('.execution-command-history')).toBeVisible();
   await expect(
     developer.locator('.execution-command-card').last().locator('.execution-activity'),
   ).toHaveCount(2);
   await expect(developer.getByRole('alert')).toHaveCount(0);
+  await liveCard.getByRole('button', { name: '已执行2条命令', exact: true }).click();
+  await expect(liveCard.locator('.execution-activity')).toHaveCount(0);
+  await liveCard.getByRole('button', { name: '已执行2条命令', exact: true }).click();
   const output = await command.locator('.execution-output').textContent();
   expect(output?.match(/starting browser stream/g)).toHaveLength(1);
   const details = developer.locator('.execution-details');
   await details.locator(':scope > summary').click();
   await details.locator(':scope > summary').click();
+  await expect(
+    liveCard.getByRole('button', { name: '已执行2条命令', exact: true }),
+  ).toHaveAttribute('aria-expanded', 'false');
+  await liveCard.getByRole('button', { name: '已执行2条命令', exact: true }).click();
   await expect(command).toContainText('finished stream');
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.screenshot({ path: 'artifacts/browser/ticket-execution-logs.png', fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(

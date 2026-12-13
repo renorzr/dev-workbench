@@ -1,6 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ChevronDown,
+  ChevronRight,
   FileCode2,
   MessageSquare,
   RefreshCw,
@@ -29,48 +31,103 @@ const icons = {
   answer: UserRound,
   error: CircleAlert,
 };
-function ExpandableExecutionText({ text, output = false }: { text: string; output?: boolean }) {
-  const [expanded, setExpanded] = useState(false);
-  const [collapsible, setCollapsible] = useState(false);
-  const container = useRef<HTMLDivElement>(null);
-  const contentId = useId();
-  useEffect(() => {
-    const element = container.current?.querySelector<HTMLElement>('code, pre');
-    if (!element) return;
-    const measure = () => {
-      const lineHeight = Number.parseFloat(getComputedStyle(element).lineHeight);
-      setCollapsible(element.scrollHeight > lineHeight * 2 + 1);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [text]);
-  const Content = output ? 'pre' : 'code';
+function DiffLines({ text, kind }: { text: string; kind?: string }) {
+  const lines = text.split('\n');
   return (
-    <div
-      ref={container}
-      className={output ? 'execution-command-output' : 'execution-command-block'}
-    >
-      <Content
-        id={contentId}
-        className={`${output ? 'execution-output' : 'execution-command'}${expanded ? '' : ' execution-text-clamped'}`}
-      >
-        {text}
-      </Content>
-      {collapsible && (
-        <button
-          type="button"
-          className="execution-text-toggle"
-          aria-expanded={expanded}
-          aria-controls={contentId}
-          onClick={() => setExpanded((value) => !value)}
+    <>
+      {lines.map((line, index) => (
+        <span
+          key={index}
+          className={
+            kind === 'add' ||
+            (kind !== 'delete' && line.startsWith('+') && !line.startsWith('+++ '))
+              ? 'execution-diff-addition'
+              : kind === 'delete' || (line.startsWith('-') && !line.startsWith('--- '))
+                ? 'execution-diff-deletion'
+                : line.startsWith('@@')
+                  ? 'execution-diff-hunk'
+                  : undefined
+          }
         >
-          {expanded ? '收起' : '展开'}
-          {output ? '输出' : '命令'}
-        </button>
+          {line}
+          {index < lines.length - 1 ? '\n' : ''}
+        </span>
+      ))}
+    </>
+  );
+}
+function FileChangeOutput({ activity }: { activity: ExecutionActivity }) {
+  const files = activity.files ?? [];
+  return (
+    <pre className="execution-output execution-diff">
+      {files.length ? (
+        files.map((file, index) => (
+          <Fragment key={index}>
+            <span>
+              {file.kind ? `[${file.kind}] ` : ''}
+              {file.path}
+              {file.diff ? '\n' : ''}
+            </span>
+            <DiffLines text={file.diff} kind={file.kind} />
+            {index < files.length - 1 ? '\n\n' : ''}
+          </Fragment>
+        ))
+      ) : (
+        <DiffLines text={activity.output} />
       )}
-    </div>
+    </pre>
+  );
+}
+function CommandCard({ items }: { items: ExecutionActivity[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const historyId = useId();
+  const liveOutput = useRef<HTMLDivElement>(null);
+  const running = items.filter((item) => item.status === 'RUNNING');
+  const completed = items.filter((item) => item.status !== 'RUNNING');
+  useEffect(() => {
+    const element = liveOutput.current;
+    if (!element) return;
+    const followOutput = () => {
+      element.scrollTop = element.scrollHeight;
+    };
+    followOutput();
+    const observer = new ResizeObserver(followOutput);
+    observer.observe(element);
+    for (const child of element.children) observer.observe(child);
+    return () => observer.disconnect();
+  }, [items]);
+  const Chevron = expanded ? ChevronDown : ChevronRight;
+  return (
+    <section className="execution-command-card" aria-label="连续命令">
+      <button
+        type="button"
+        className="execution-command-summary"
+        aria-expanded={expanded}
+        aria-controls={historyId}
+        onClick={() => setExpanded((value) => !value)}
+      >
+        <Terminal size={15} />
+        <span>已执行{items.length}条命令</span>
+        <Chevron size={15} />
+      </button>
+      <div id={historyId} className="execution-command-history" hidden={!expanded}>
+        {expanded &&
+          completed.map((activity) => <ActivityEntry key={activity.id} activity={activity} />)}
+      </div>
+      {running.length > 0 && (
+        <div
+          ref={liveOutput}
+          className="execution-command-live"
+          role="region"
+          aria-label="正在执行的命令与输出"
+          tabIndex={0}
+        >
+          {running.map((activity) => (
+            <ActivityEntry key={activity.id} activity={activity} />
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 function ActivityEntry({ activity: a }: { activity: ExecutionActivity }) {
@@ -87,7 +144,7 @@ function ActivityEntry({ activity: a }: { activity: ExecutionActivity }) {
         </span>
         <time>{formatTime(a.createdAt)}</time>
       </header>
-      {a.kind === 'command' && <ExpandableExecutionText text={a.title} />}
+      {a.kind === 'command' && <code className="execution-command">{a.title}</code>}
       {a.kind === 'tool' && a.title !== '调用工具' && (
         <code className="execution-command">{a.title}</code>
       )}
@@ -105,8 +162,8 @@ function ActivityEntry({ activity: a }: { activity: ExecutionActivity }) {
       {a.output &&
         (a.kind === 'message' || a.kind === 'answer' ? (
           <RenderMarkdown text={a.output} className="execution-message" />
-        ) : a.kind === 'command' ? (
-          <ExpandableExecutionText text={a.output} output />
+        ) : a.kind === 'files' ? (
+          <FileChangeOutput activity={a} />
         ) : (
           <pre className="execution-output">{a.output}</pre>
         ))}
@@ -223,16 +280,7 @@ export function RunActivity({ run, initiallyOpen = false }: { run: Run; initiall
           <div className="execution-activities">
             {groups.map((group) =>
               group.commands ? (
-                <section
-                  className="execution-command-card"
-                  aria-label="连续命令"
-                  tabIndex={0}
-                  key={group.id}
-                >
-                  {group.items.map((activity) => (
-                    <ActivityEntry key={activity.id} activity={activity} />
-                  ))}
-                </section>
+                <CommandCard key={group.id} items={group.items} />
               ) : (
                 <ActivityEntry key={group.id} activity={group.items[0]} />
               ),
