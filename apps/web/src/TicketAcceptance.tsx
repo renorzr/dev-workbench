@@ -180,7 +180,7 @@ export function TicketAcceptance({
       {record?.status === 'REGISTERING' && <p role="status">程序正在将固定成果合入默认分支…</p>}
       {record?.deploymentId && (
         <p className="muted">
-          验收依据：已验证部署 <code>{record.deploymentId.slice(0, 8).toUpperCase()}</code>
+          验收依据：部署版本 <code>{record.deploymentId.slice(0, 8).toUpperCase()}</code>
           ，固定版本不随站点切换变化。
         </p>
       )}

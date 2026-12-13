@@ -3949,6 +3949,19 @@ code.execution-command {
 .deployment-panel p {
   overflow-wrap: anywhere;
 }
+.deployment-timing {
+  margin: 10px 0;
+  font-size: 13px;
+  line-height: 1.8;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.deployment-timing progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}
 .deployment-record {
   border-top: 1px solid var(--line);
   padding: 12px 0;

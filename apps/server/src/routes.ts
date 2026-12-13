@@ -476,7 +476,13 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
     const ticket = w.tasks.ticket(param(request, 'id'));
     return w.deployments
       .list(ticket.id)
-      .map(({ config, snapshot, ...d }) => ({ ...d, jobStatus: w.tasks.job(d.jobId).status }));
+      .map(({ config, snapshot, ...d }) => ({
+        ...d,
+        verifyEnabled: config?.verify !== false,
+        rollbackDisabled: config?.rollback === false,
+        progress: w.deployments.fileProgress(d.id),
+        jobStatus: w.tasks.job(d.jobId).status,
+      }));
   });
   app.post('/api/tickets/:id/deploy', async (request) => {
     const ticket = w.tasks.ticket(param(request, 'id'));

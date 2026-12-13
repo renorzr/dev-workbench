@@ -1,3 +1,5 @@
+import { basename } from 'node:path';
+import type { FileProgress } from './deployment-progress.js';
 import { eq } from 'drizzle-orm';
 import { deployments, projects, type Db } from '@workbench/database';
 import { requireValue } from '@workbench/core';
@@ -41,6 +43,7 @@ const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex
 // A host is enrolled once in Workbench's local metadata. Project recipes retain
 // their original absolute paths. The host serves pointer(projectId), independent
 // of the Backend process and the source worktree.
+type Track = (value: FileProgress) => void;
 export class StaticPublications {
   constructor(
     readonly db: Db,
@@ -121,10 +124,17 @@ export class StaticPublications {
     )
       throw new Error('静态发布目录的版本归属不一致');
   }
-  private async copyInventory(d: Deployment, source: string, target: string, missingOnly = false) {
+  private async copyInventory(
+    d: Deployment,
+    source: string,
+    target: string,
+    missingOnly = false,
+    track?: Track,
+  ) {
     const inventory = inventorySchema.parse(
       JSON.parse(await readFile(resolve(d.artifactPath, 'files.json'), 'utf8')),
     );
+    let completed = 0;
     for (const item of inventory) {
       const destination = this.relative(target, item.path);
       const existing = missingOnly ? await lstat(destination).catch(absent) : null;
@@ -141,12 +151,14 @@ export class StaticPublications {
         throw new Error(`静态产物校验失败：${item.path}`);
       await mkdir(dirname(destination), { recursive: true });
       await writeFile(destination, bytes);
+      track?.({ label: '准备兼容资源', completed: ++completed, total: inventory.length });
     }
   }
-  private async verifyInventory(d: Deployment, site: string) {
+  private async verifyInventory(d: Deployment, site: string, track?: Track) {
     const inventory = inventorySchema.parse(
       JSON.parse(await readFile(resolve(d.artifactPath, 'files.json'), 'utf8')),
     );
+    let completed = 0;
     for (const item of inventory) {
       const file = this.relative(site, item.path);
       if (!(await lstat(file)).isFile() || (await realpath(file)) !== file)
@@ -154,6 +166,7 @@ export class StaticPublications {
       const bytes = await readFile(file);
       if (bytes.length !== item.bytes || digest(bytes) !== item.sha256)
         throw new Error(`静态候选版本尚未完整发布：${item.path}`);
+      track?.({ label: '检查本地产物', completed: ++completed, total: inventory.length });
     }
   }
   private async target(projectId: string): Promise<string | null> {
@@ -245,7 +258,12 @@ export class StaticPublications {
       deploymentId: current.id,
     };
   }
-  async prepare(d: Deployment) {
+  async isServing(d: Deployment) {
+    if ((await this.target(d.projectId)) !== this.site(d)) return false;
+    await this.verifyMarker(this.site(d), d);
+    return true;
+  }
+  async prepare(d: Deployment, track?: Track) {
     if (!this.enabled(d)) return;
     await this.ensureSite(d);
     const previousTarget = await this.target(d.projectId);
@@ -255,20 +273,39 @@ export class StaticPublications {
       await this.verifyMarker(previousTarget, previous);
       // Copy only the previous version's inventory. Do not perpetually inherit
       // older bundles which happen to remain in the old publication directory.
-      await this.copyInventory(previous, previousTarget, this.site(d));
+      await this.copyInventory(previous, previousTarget, this.site(d), false, track);
       await mkdir(dirname(this.markerPath(d)), { recursive: true });
       const markerRelative = this.markerPath(d).slice(this.site(d).length + 1);
       await copyFile(this.relative(previousTarget, markerRelative), this.markerPath(d));
-    } else if (previousTarget) throw new Error('站点已有未登记版本，不能覆盖');
+    } else if (previousTarget) {
+      // A test publish may have been interrupted after the local switch.
+      // Only a known, stopped, no-rollback candidate can be superseded.
+      const previousId = basename(dirname(dirname(previousTarget)));
+      const previous = this.db
+        .select()
+        .from(deployments)
+        .where(eq(deployments.id, previousId))
+        .get();
+      if (
+        !previous ||
+        previous.projectId !== d.projectId ||
+        previous.config?.rollback !== false ||
+        !previous.stopConfirmed ||
+        !['FAILED', 'INTERRUPTED'].includes(previous.status) ||
+        previousTarget !== this.site(previous)
+      )
+        throw new Error('站点已有未登记版本，不能覆盖');
+      await this.verifyMarker(previousTarget, previous);
+    }
     await writeFile(
       resolve(d.artifactPath, 'static-publication.json'),
       JSON.stringify({ previousTarget, target: this.site(d) }, null, 2),
     );
   }
-  async activate(d: Deployment) {
+  async activate(d: Deployment, track?: Track) {
     if (!this.enabled(d)) return;
     await this.verifyMarker(this.site(d), d);
-    await this.verifyInventory(d, this.site(d));
+    await this.verifyInventory(d, this.site(d), track);
     const state = JSON.parse(
       await readFile(resolve(d.artifactPath, 'static-publication.json'), 'utf8'),
     );

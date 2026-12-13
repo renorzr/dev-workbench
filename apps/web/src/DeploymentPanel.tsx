@@ -14,6 +14,11 @@ type Deployment = {
   url: string | null;
   error: string | null;
   createdAt: number;
+  finishedAt?: number | null;
+  phaseTimes?: Array<{ phase: string; startedAt: number }> | null;
+  verifyEnabled?: boolean;
+  rollbackDisabled?: boolean;
+  progress?: { completed: number; total: number; label: string };
   configHash: string | null;
   sourceHash: string | null;
   jobId: string;
@@ -26,11 +31,60 @@ type Deployment = {
 const phases: Record<string, string> = {
   CONFIGURING: '检查配置',
   BUILDING: '构建中',
-  PUBLISHING: '部署中',
+  PREPARING: '准备发布目录',
+  PUBLISHING: '发布中',
   VERIFYING: '验证中',
   ROLLING_BACK: '回退中',
   READY: '可验收',
 };
+function duration(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return seconds < 60
+    ? seconds + ' 秒'
+    : Math.floor(seconds / 60) + ' 分 ' + (seconds % 60) + ' 秒';
+}
+function DeploymentTiming({ record: d }: { record: Deployment }) {
+  const running = d.status === 'RUNNING';
+  const end = d.finishedAt ?? (running ? Date.now() : null);
+  const stages = d.phaseTimes?.length ? d.phaseTimes : [{ phase: d.phase, startedAt: d.createdAt }];
+  const progress = running && d.progress;
+  return (
+    <div className="deployment-timing" role={running ? 'status' : undefined}>
+      {end !== null && (
+        <div>
+          <strong>{running ? (phases[d.phase] ?? d.phase) : '部署耗时'}</strong> ·{' '}
+          {duration(end - d.createdAt)}
+          {d.phaseTimes?.length ? (
+            <div className="muted">
+              {stages
+                .map(
+                  (stage, i) =>
+                    (phases[stage.phase] ?? stage.phase).replace(/中$/, '') +
+                    ' ' +
+                    duration((stages[i + 1]?.startedAt ?? end) - stage.startedAt),
+                )
+                .join(' · ')}
+            </div>
+          ) : null}
+        </div>
+      )}
+      {progress && (
+        <div>
+          {progress.label} · {progress.completed.toLocaleString()} /{' '}
+          {progress.total.toLocaleString()} 文件{' '}
+          <progress aria-label={progress.label} value={progress.completed} max={progress.total} />
+        </div>
+      )}
+      {(d.verifyEnabled === false || d.rollbackDisabled) && (
+        <small className="muted">
+          {[d.verifyEnabled === false && '未启用站点验证', d.rollbackDisabled && '已关闭自动回退']
+            .filter(Boolean)
+            .join(' · ')}
+        </small>
+      )}
+    </div>
+  );
+}
 export function DeploymentPanel({
   project,
   ticket,
@@ -147,6 +201,7 @@ export function DeploymentPanel({
             </button>
           )}
       </div>
+      {latest?.status === 'RUNNING' && <DeploymentTiming record={latest} />}
       {deploymentReview?.current && (
         <p className="deployment-owner">
           站点当前生效：
@@ -177,12 +232,13 @@ export function DeploymentPanel({
             {' '}
             部署 {current.id.slice(0, 8).toUpperCase()} · {formatDateTime(current.createdAt)}
           </span>
+          {current.verifyEnabled === false && <span className="muted"> · 未启用站点验证</span>}
         </p>
       ) : (
         <p className="muted">
           {running
             ? latest?.status === 'RUNNING'
-              ? `正在${phases[latest.phase] ?? '部署'}，验证通过后可验收。`
+              ? '部署完成后可验收。'
               : candidate?.pending?.status === 'PENDING'
                 ? '同步或部署任务已排队，执行后显示部署进度。'
                 : candidate?.pending?.status === 'PAUSED'
@@ -213,7 +269,9 @@ export function DeploymentPanel({
               <strong>
                 {d.id.slice(0, 8).toUpperCase()} ·{' '}
                 {d.status === 'READY'
-                  ? '验证通过'
+                  ? d.verifyEnabled === false
+                    ? '已发布'
+                    : '验证通过'
                   : d.status === 'FAILED'
                     ? '部署失败'
                     : d.status === 'BLOCKED'
@@ -239,6 +297,7 @@ export function DeploymentPanel({
                 {formatDateTime(d.createdAt)} · 源码 {d.sourceHash?.slice(0, 10) ?? '未记录'} · 配置{' '}
                 {d.configHash?.slice(0, 10) ?? '未记录'}
               </p>
+              {d.status !== 'RUNNING' && <DeploymentTiming record={d} />}
               {d.error && <p className="inline-error">{d.error}</p>}
               <p className="muted">
                 完整构建、部署与验证日志见“执行与测试”中的 Run {d.runId.slice(0, 8).toUpperCase()}。

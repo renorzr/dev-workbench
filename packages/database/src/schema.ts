@@ -279,6 +279,9 @@ export const deployments = sqliteTable('deployments', {
     .references(() => workspaces.id),
   status: text('status').notNull(),
   phase: text('phase').notNull(),
+  phaseTimes: text('phase_times', { mode: 'json' }).$type<
+    Array<{ phase: string; startedAt: number }>
+  >(),
   url: text('url'),
   config: text('config', { mode: 'json' }).$type<Record<string, unknown>>(),
   // Audited capability upgrade for historical recipes; preserve frozen config/hash.

@@ -615,7 +615,7 @@ export class Scheduler {
         })
         .join(
           '; ',
-        )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${ticketPolicy && !ticketPolicy.willDeploy ? '本项目不自动部署。' : testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${answerContext}\n${executionInstructions}${ticketPolicy ? '\n' + evidence + '\n' + ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? '\n' + actionTestInstructions(testPolicy) : ''}`;
+        )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${ticketPolicy && !ticketPolicy.willDeploy ? '本项目不自动部署。' : testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback（verify 和 rollback 各自可显式设为布尔值 false，测试环境按要求关闭后不得补跑 HTTPS 探测或回滚）、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。按配方决定是否验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${answerContext}\n${executionInstructions}${ticketPolicy ? '\n' + evidence + '\n' + ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? '\n' + actionTestInstructions(testPolicy) : ''}`;
       let prompt = basePrompt;
       for (let round = 0; ; round++) {
         if (this.closing) throw new Error('工作台正在关闭，停止执行');
@@ -859,18 +859,25 @@ export class Scheduler {
               return;
             }
             const reason = error instanceof Error ? error.message : String(error);
-            const phase =
+            const failedDeployment =
               error instanceof DeploymentFailure
-                ? this.deployments.get(error.deploymentId).phase
-                : '';
+                ? this.deployments.get(error.deploymentId)
+                : undefined;
+            const failFast =
+              failedDeployment?.config?.verify === false &&
+              failedDeployment.config.rollback === false;
             report = {
               ...report,
               outcome: 'FAILED',
               summary: `本地部署未完成：${reason}`,
               diagnostics: [...report.diagnostics, reason],
-              remaining: ['完成本地部署并验证实际验收地址'],
+              remaining: ['完成本地部署和配方要求的检查'],
             };
-            if (phase !== 'CONFIGURING' && round < MAX_DIAGNOSTIC_FOLLOWUPS) {
+            if (
+              !failFast &&
+              failedDeployment?.phase !== 'CONFIGURING' &&
+              round < MAX_DIAGNOSTIC_FOLLOWUPS
+            ) {
               const next = this.continueDiagnosis(
                 job,
                 run,

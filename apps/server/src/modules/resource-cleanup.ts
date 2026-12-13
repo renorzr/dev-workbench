@@ -1,3 +1,4 @@
+import { StaticPublications } from './static-publications.js';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import {
   projects,
@@ -303,7 +304,22 @@ export class ResourceCleanup {
     await assertOwnedDirectory(record.artifactPath, resolve(this.root, 'artifacts/deployments'));
     const reference = await processReference([record.artifactPath]);
     if (reference) throw new Error(reference);
-    if (record.url) {
+    if (record.config?.verify === false) {
+      if (record.executionContract?.staticPublication) {
+        if (await new StaticPublications(this.db, this.root).isServing(record))
+          throw new Error('本地入口仍在使用此部署版本，保留产物');
+      } else {
+        const current =
+          project.currentDeploymentId &&
+          this.db
+            .select()
+            .from(deployments)
+            .where(eq(deployments.id, project.currentDeploymentId))
+            .get();
+        if (!current || current.url !== record.url || current.status !== 'READY')
+          throw new Error('无法确认此地址已由新版本接管，保留产物');
+      }
+    } else if (record.url) {
       const markerUrl = new URL(
         typeof record.config?.versionPath === 'string'
           ? record.config.versionPath

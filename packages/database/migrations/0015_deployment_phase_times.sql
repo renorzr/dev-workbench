@@ -1,0 +1,1 @@
+ALTER TABLE `deployments` ADD `phase_times` text;

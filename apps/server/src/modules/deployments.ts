@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { gitFile, gitSnapshot } from '../infrastructure/git.js';
 import { Dependencies } from './dependencies.js';
 import { Mainline } from './mainline.js';
+import { progressReader, type FileProgress } from './deployment-progress.js';
 import { StaticPublications } from './static-publications.js';
 import {
   publishedResourcePolicy,
@@ -39,8 +40,8 @@ export const deploymentConfigSchema = z
       }, '验收地址须使用 HTTPS；回环地址可用于内部检查'),
     build: z.string().trim().min(1),
     deploy: z.string().trim().min(1),
-    verify: z.string().trim().min(1),
-    rollback: z.string().trim().min(1).optional(),
+    verify: z.union([z.string().trim().min(1), z.literal(false)]),
+    rollback: z.union([z.string().trim().min(1), z.literal(false)]).optional(),
     // Opt in only when publish/verify/rollback use frozen artifacts exclusively.
     artifactExecution: z.boolean().default(false),
     artifactManifestPaths: z.array(z.string().min(1)).default([]),
@@ -77,6 +78,10 @@ const hash = (value: unknown) =>
 
 export class Deployments {
   readonly staticPublications: StaticPublications;
+  private progress = new Map<string, FileProgress>();
+  fileProgress(deploymentId: string) {
+    return this.progress.get(deploymentId);
+  }
   private active = new Map<string, { stop: () => Promise<void> }>();
   private interrupted = new Set<string>();
   private closing = false;
@@ -116,6 +121,14 @@ export class Deployments {
   }
   private update(deploymentId: string, values: Partial<Deployment>) {
     this.db.transaction((tx) => {
+      if (values.phase) {
+        const current = this.get(deploymentId);
+        if (current.phase !== values.phase)
+          values.phaseTimes = [
+            ...(current.phaseTimes ?? [{ phase: current.phase, startedAt: current.createdAt }]),
+            { phase: values.phase, startedAt: Date.now() },
+          ];
+      }
       tx.update(deployments)
         .set({ ...values, updatedAt: Date.now() })
         .where(eq(deployments.id, deploymentId))
@@ -336,6 +349,7 @@ export class Deployments {
         artifactCleanedAt: null,
         status: 'RUNNING',
         phase: 'PUBLISHING',
+        phaseTimes: [{ phase: 'PUBLISHING', startedAt: Date.now() }],
         pid: null,
         processStart: null,
         stopConfirmed: true,
@@ -466,6 +480,8 @@ export class Deployments {
       this.event(d, 'item/commandExecution/outputDelta', { ...common, itemId, delta });
       void appendFile(resolve(d.artifactPath, 'deployment.log'), delta).catch(() => {});
     };
+    const track = progressReader((value) => this.progress.set(d.id, value));
+    child.stdout.on('data', track);
     child.stdout.on('data', log);
     child.stderr.on('data', log);
     const pid = child.pid;
@@ -533,11 +549,26 @@ export class Deployments {
     } finally {
       clearTimeout(timer);
       this.active.delete(d.jobId);
+      this.progress.delete(d.id);
+      child.stdout.off('data', track);
       child.stdout.off('data', log);
       child.stderr.off('data', log);
     }
   }
   private async checkPublic(d: Deployment, config: Config, expectedId = d.id) {
+    if (config.verify === false) {
+      if (this.staticPublications.enabled(d)) {
+        if (!(await this.staticPublications.isServing(this.get(expectedId))))
+          throw new Error('本地静态入口与登记版本不一致');
+      } else if (
+        expectedId !== d.id ||
+        this.get(d.id).status !== 'READY' ||
+        this.db.select().from(projects).where(eq(projects.id, d.projectId)).get()
+          ?.currentDeploymentId !== d.id
+      )
+        throw new Error('未启用站点验证，无法确认当前发布版本');
+      return;
+    }
     const options = {
       headers: { 'cache-control': 'no-cache' },
       signal: AbortSignal.timeout(20000),
@@ -648,6 +679,7 @@ export class Deployments {
         if (d.recoveryAttempts >= 3) throw new Error('部署自动恢复已达 3 次，请查看日志后重试部署');
         this.update(d.id, { recoveryAttempts: d.recoveryAttempts + 1, error: null });
         if (['PUBLISHING', 'VERIFYING', 'ROLLING_BACK', 'READY'].includes(d.phase)) {
+          if (config.verify === false) throw new Error('发布曾中断，未启用站点验证，需重新部署');
           // A completed publish can have lost its response. Verify it; never replay migrations blindly.
           await this.staticPublications.activate(d);
           await this.command(d, config, 'VERIFYING', config.verify, publishCwd);
@@ -673,22 +705,30 @@ export class Deployments {
           d.projectId,
           new Dependencies(this.db).result(d.resultId).commit,
         );
-      await this.staticPublications.prepare(d);
+      const track = (value: FileProgress) => this.progress.set(d.id, value);
+      if (this.staticPublications.enabled(d)) this.update(d.id, { phase: 'PREPARING' });
+      await this.staticPublications.prepare(d, track);
+      this.progress.delete(d.id);
       await this.command(d, config, 'PUBLISHING', config.deploy, publishCwd);
-      await this.staticPublications.activate(d);
+      await this.staticPublications.activate(d, track);
       await registerPublishedResources(d.id, d.artifactPath, config.publishedResources);
-      await this.command(d, config, 'VERIFYING', config.verify, publishCwd);
-      await this.checkPublic(d, config);
+      this.progress.delete(d.id);
+      if (config.verify !== false) {
+        await this.command(d, config, 'VERIFYING', config.verify, publishCwd);
+        await this.checkPublic(d, config);
+      }
       return this.ready(d);
     } catch (error) {
+      this.progress.delete(d.id);
       // A failed rollout may have created its own release copy before rollback.
       await registerPublishedResources(d.id, d.artifactPath, config.publishedResources).catch(
         () => {},
       );
       if (error instanceof DeploymentInterrupted) {
-        await this.staticPublications.rollback(d).catch((rollbackError) => {
-          error.message += `；静态入口回退未确认：${rollbackError instanceof Error ? rollbackError.message : rollbackError}`;
-        });
+        if (config.rollback !== false)
+          await this.staticPublications.rollback(d).catch((rollbackError) => {
+            error.message += `；静态入口回退未确认：${rollbackError instanceof Error ? rollbackError.message : rollbackError}`;
+          });
         await this.preservePrevious(d, config);
         this.update(d.id, { status: 'INTERRUPTED', error: error.message });
         throw error;
@@ -698,6 +738,7 @@ export class Deployments {
         error instanceof DeploymentFailure ? error.stopped : this.get(d.id).stopConfirmed;
       if (
         stopped &&
+        config.rollback !== false &&
         (config.rollback || this.staticPublications.enabled(d)) &&
         ['PUBLISHING', 'VERIFYING', 'ROLLING_BACK'].includes(this.get(d.id).phase)
       ) {

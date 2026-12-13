@@ -787,3 +787,60 @@ if(phase==='build') await copyFile(process.env.WORKBENCH_DEPLOYMENT_MANIFEST,joi
     await f.close();
   }
 });
+
+it('publishes a test environment without HTTP verification and exposes live file progress and stage times', async () => {
+  const f = await deploymentFixture();
+  try {
+    Object.assign(f.config, {
+      verify: false,
+      rollback: false,
+      url: 'http://127.0.0.1:1/',
+      deploy:
+        `printf '%s\\n' 'WORKBENCH_PROGRESS {"completed":2,"total":5,"label":"发布文件"}'; ` +
+        f.config.deploy,
+    });
+    await f.configure();
+    await writeFile(f.gate + '-publish', 'wait');
+    const ticket = f.createTicket();
+    await until(
+      () => !!f.w.deployments.fileProgress(f.w.deployments.list(ticket.id)[0]?.id ?? ''),
+      10000,
+    );
+    const d = f.w.deployments.list(ticket.id)[0]!;
+    expect(f.w.deployments.fileProgress(d.id)).toEqual({
+      completed: 2,
+      total: 5,
+      label: '发布文件',
+    });
+    await rm(f.gate + '-publish');
+    await until(() => f.w.tasks.ticket(ticket.id).status === 'REVIEW', 10000);
+    const done = f.w.deployments.get(d.id);
+    expect(done.status).toBe('READY');
+    expect(done.phaseTimes?.map((p) => p.phase)).toEqual(['CONFIGURING', 'BUILDING', 'PUBLISHING']);
+    expect(f.w.deployments.fileProgress(d.id)).toBeUndefined();
+    await f.w.deployments.assertCurrent(d.id);
+    expect(await readFile(join(done.artifactPath, 'deployment.log'), 'utf8')).not.toContain(
+      '[VERIFYING]',
+    );
+  } finally {
+    await f.close();
+  }
+});
+it('fails a disposable deployment once without hidden rollback or AI repair', async () => {
+  const f = await deploymentFixture();
+  try {
+    Object.assign(f.config, { verify: false, rollback: false, deploy: 'exit 31' });
+    await f.configure();
+    const t = f.createTicket();
+    await until(() => f.w.tasks.ticket(t.id).status === 'FAILED', 10000);
+    const records = f.w.deployments.list(t.id);
+    expect(records).toHaveLength(1);
+    expect(f.calls()).toBe(1);
+    expect(records[0]).toMatchObject({ phase: 'PUBLISHING', status: 'FAILED' });
+    expect(await readFile(join(records[0]!.artifactPath, 'deployment.log'), 'utf8')).not.toContain(
+      'ROLLING_BACK',
+    );
+  } finally {
+    await f.close();
+  }
+});

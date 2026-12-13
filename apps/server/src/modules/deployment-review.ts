@@ -114,7 +114,7 @@ export function deploymentReview(db: Db, projectId: string): DeploymentReview {
             mode === 'CURRENT'
               ? '该 Ticket 的最新成果正在验收站点生效。'
               : mode === 'ARTIFACT'
-                ? '复用已验证的保留产物，执行发布与站点校验。'
+                ? '复用保留产物，按原配方发布和检查。'
                 : mode === 'PREPARE'
                   ? '可复用产物已不可用；将从固定成果创建独立工作区，同步最新主分支并按所选回归范围处理，再构建部署。可能生成新的待验收成果，不收集原工作区后续修改。'
                   : '当前没有可切换的固定成果或项目未启用部署。',

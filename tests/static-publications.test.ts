@@ -339,3 +339,47 @@ it('rejects an incomplete private publication before exposing it at the real hos
     await f.close();
   }
 }, 25000);
+
+it('does not roll back or certify an interrupted no-verify static publish, and permits an explicit fresh publish', async () => {
+  const f = await setup();
+  try {
+    await f.create();
+    await f.enroll();
+    const config = {
+      ...JSON.parse(f.config),
+      verify: false,
+      rollback: false,
+      url: 'http://127.0.0.1:1/',
+    };
+    await writeFile(join(f.configDir, 'deploy.json'), JSON.stringify(config));
+    await git(f.repositoryPath, ['add', '.workbench/deploy.json']);
+    await git(f.repositoryPath, ['commit', '-m', 'Disable test site probes']);
+    const { deployment: d } = await f.create();
+    expect(await f.marker()).toBe(d.id);
+    f.store.db
+      .update(deployments)
+      .set({ status: 'INTERRUPTED', phase: 'PUBLISHING' })
+      .where(eq(deployments.id, d.id))
+      .run();
+    const restarted = new Deployments(f.store.db, f.root);
+    await expect(
+      restarted.execute(
+        {
+          projectId: f.project.id,
+          ticketId: d.ticketId,
+          workspaceId: d.workspaceId,
+          jobId: d.jobId,
+          runId: d.runId,
+        },
+        d.id,
+      ),
+    ).rejects.toThrow('发布曾中断');
+    expect(restarted.get(d.id).status).toBe('FAILED');
+    expect(await f.marker()).toBe(d.id);
+    expect(f.w.projects.get(f.project.id).currentDeploymentId).toBeNull();
+    const next = await f.create();
+    expect(await f.marker()).toBe(next.deployment.id);
+  } finally {
+    await f.close();
+  }
+}, 25000);
