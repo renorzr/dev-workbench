@@ -638,11 +638,13 @@ export class Agents {
         .set({ status: 'WAITING_USER', updatedAt: Date.now() })
         .where(eq(runs.id, runId))
         .run();
-      if (job)
+      if (job) {
         tx.update(jobs)
           .set({ status: 'BLOCKED', updatedAt: Date.now() })
           .where(eq(jobs.id, job.id))
           .run();
+        emit(tx, projectId, 'job.blocked', { jobId: job.id, runId, reason: '等待用户答复' });
+      }
       emit(tx, projectId, 'ticket.updated', {
         ticketId,
         status: 'BLOCKED',

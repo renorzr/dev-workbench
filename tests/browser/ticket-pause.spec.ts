@@ -49,6 +49,13 @@ test('pauses from the Ticket header, preserves state across reload, and continue
   await page.reload();
   await expect(f.header.getByRole('button', { name: '继续开发', exact: true })).toBeVisible();
   await page.screenshot({ path: 'artifacts/browser/ticket-paused.png', fullPage: true });
+  await f.header.getByRole('button', { name: '查看 Diff', exact: true }).click();
+  const diffDialog = page.getByRole('dialog', { name: '工作区 Diff' });
+  await expect(diffDialog).toBeVisible();
+  expect((await (await page.request.get(`/api/tickets/${f.ticket.id}`)).json()).status).toBe(
+    'PAUSED',
+  );
+  await diffDialog.getByRole('button', { name: '关闭' }).click();
   await f.header.getByRole('button', { name: '继续开发', exact: true }).click();
   await expect(page.locator('.issue-meta').getByText('待验收', { exact: true })).toBeVisible();
   const after = await (await page.request.get(`/api/projects/${f.project.id}/snapshot`)).json();
@@ -75,7 +82,8 @@ test('requires Diff review only after source changes and supports the confirmati
   await f.header.getByRole('button', { name: '继续开发', exact: true }).click();
   const modal = page.getByRole('dialog', { name: '核对后继续开发' });
   await expect(modal).toContainText('later-user-change.txt');
-  await expect(modal.getByRole('button', { name: '确认并继续开发' })).toBeDisabled();
+  await expect(modal.getByRole('button', { name: '确认并继续开发' })).toBeEnabled();
+  await expect(modal.getByRole('checkbox')).toHaveCount(0);
   expect((await (await page.request.get(`/api/tickets/${f.ticket.id}`)).json()).status).toBe(
     'PAUSED',
   );
@@ -85,7 +93,6 @@ test('requires Diff review only after source changes and supports the confirmati
     path: 'artifacts/browser/ticket-pause-review-mobile.png',
     fullPage: true,
   });
-  await modal.getByRole('checkbox', { name: '已核对 Diff，允许从当前工作区继续' }).check();
   await modal.getByRole('button', { name: '确认并继续开发' }).click();
   await expect(page.locator('.issue-meta').getByText('待验收', { exact: true })).toBeVisible();
 });

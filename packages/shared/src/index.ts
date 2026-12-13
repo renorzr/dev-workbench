@@ -388,6 +388,10 @@ export interface Action {
   updatedAt: number;
 }
 export interface Job {
+  queuedAt?: number;
+  startedAt?: number | null;
+  statusChangedAt?: number;
+  finishedAt?: number | null;
   id: string;
   projectId: string;
   jobType: string;

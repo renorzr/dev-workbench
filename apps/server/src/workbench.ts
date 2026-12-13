@@ -13,6 +13,7 @@ import { backfillTicketAnswers } from './modules/answers.js';
 import { Acceptances } from './modules/acceptances.js';
 import { ResourceCleanup } from './modules/resource-cleanup.js';
 import { Mainline } from './modules/mainline.js';
+import { queueJobs } from './modules/queue-jobs.js';
 
 export class Workbench {
   readonly projects: Projects;
@@ -200,12 +201,7 @@ export class Workbench {
         .where(eq(tables.actions.projectId, projectId))
         .orderBy(desc(tables.actions.createdAt))
         .all(),
-      jobs: db
-        .select()
-        .from(tables.jobs)
-        .where(eq(tables.jobs.projectId, projectId))
-        .orderBy(desc(tables.jobs.priority), tables.jobs.createdAt)
-        .all(),
+      jobs: queueJobs(db, projectId),
       runs: db
         .select(
           compactRuns

@@ -29,7 +29,6 @@ import {
   requireValue,
   DomainError,
   assertTicketTransition,
-  isTerminal,
 } from '@workbench/core';
 import { Dependencies } from './dependencies.js';
 
@@ -747,24 +746,41 @@ export class Tasks {
   }
   cancelPending(jobId: string) {
     const job = this.job(jobId);
-    if (isTerminal(job.status)) return job;
-    if (!['PENDING', 'PAUSED'].includes(job.status))
+    if (['COMPLETED', 'CANCELLED'].includes(job.status)) return job;
+    if (!['PENDING', 'PAUSED', 'FAILED'].includes(job.status))
       throw new DomainError('JOB_ACTIVE', '执行任务需先确认停止');
     this.db.transaction((tx) => {
       tx.update(jobs)
         .set({ status: 'CANCELLED', activeKey: null, updatedAt: Date.now() })
         .where(eq(jobs.id, jobId))
         .run();
-      if (job.jobType === 'TICKET')
+      const latest = tx
+        .select()
+        .from(jobs)
+        .where(and(eq(jobs.jobType, job.jobType), eq(jobs.targetId, job.targetId)))
+        .orderBy(desc(jobs.createdAt))
+        .get();
+      const otherActive = tx
+        .select()
+        .from(jobs)
+        .where(eq(jobs.activeKey, `${job.jobType}:${job.targetId}`))
+        .get();
+      const updatesTarget = latest?.id === job.id && (!otherActive || otherActive.id === job.id);
+      if (updatesTarget && job.jobType === 'TICKET')
         tx.update(tickets)
           .set({ status: 'CANCELLED', updatedAt: Date.now() })
           .where(eq(tickets.id, job.targetId))
           .run();
-      else
+      else if (updatesTarget)
         tx.update(actions)
           .set({ status: 'CANCELLED', updatedAt: Date.now() })
           .where(eq(actions.id, job.targetId))
           .run();
+      emit(tx, job.projectId, 'job.cancelled', {
+        jobId,
+        targetId: job.targetId,
+        previousStatus: job.status,
+      });
       emit(tx, job.projectId, 'queue.updated', { jobId });
     });
     return this.job(jobId);

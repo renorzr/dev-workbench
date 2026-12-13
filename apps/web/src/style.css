@@ -2093,6 +2093,19 @@ details[open] > summary {
   color: #708d9c;
   margin-top: 5px;
 }
+.queue-job-time {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0 0 14px;
+  color: #95adbf;
+  font-size: 0.7rem;
+  overflow-wrap: anywhere;
+}
+.queue-job-time > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
 .queue-card .job-controls {
   border: 0;
   border-top: 1px solid #2e3e49;

@@ -200,18 +200,14 @@ export class Runtimes {
       const active = tx
         .select()
         .from(jobs)
-        .where(
-          and(
-            eq(jobs.projectId, projectId),
-            inArray(jobs.status, ['CLAIMED', 'RUNNING']),
-          ),
-        )
+        .where(and(eq(jobs.projectId, projectId), inArray(jobs.status, ['CLAIMED', 'RUNNING'])))
         .all();
       for (const job of active) {
         tx.update(jobs)
           .set({ status: 'BLOCKED', error, updatedAt: Date.now() })
           .where(eq(jobs.id, job.id))
           .run();
+        emit(tx, projectId, 'job.blocked', { jobId: job.id, error });
         if (job.jobType === 'TICKET')
           tx.update(tickets)
             .set({ status: 'BLOCKED', updatedAt: Date.now() })

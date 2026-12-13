@@ -2354,6 +2354,7 @@ function Timeline({ events, runs }: { events: Snapshot['events']; runs: Run[] })
     'job.resumed': '任务已恢复',
     'ticket.answered': '用户已答复',
     'ticket.answer_resume_failed': '答复已保存，恢复执行需要处理',
+    'job.cancelled': '取消任务',
     'job.completed': '开发完成，等待验收',
     'job.failed': '任务执行失败',
     'job.blocked': '任务需要处理',
@@ -2493,6 +2494,69 @@ function RunList({ runs }: { runs: Run[] }) {
     </Empty>
   );
 }
+function JobDiffDialog({
+  job,
+  title = '工作区 Diff',
+  message,
+  close,
+  resume,
+  busy = false,
+  resumeLabel = '恢复任务',
+}: {
+  job: Job;
+  title?: string;
+  message?: string;
+  close: () => void;
+  resume: () => void;
+  busy?: boolean;
+  resumeLabel?: string;
+}) {
+  const [diff, setDiff] = useState<string | null>(null),
+    [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<{ diff: string }>(
+      `/api/${job.jobType === 'TICKET' ? 'tickets' : 'actions'}/${job.targetId}/diff`,
+      'GET',
+      undefined,
+      { signal: controller.signal },
+    )
+      .then((value) => {
+        if (!controller.signal.aborted) setDiff(value.diff);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'Diff 加载失败');
+      });
+    return () => controller.abort();
+  }, [job.jobType, job.targetId]);
+  return (
+    <Modal
+      title={title}
+      close={() => {
+        if (!busy) close();
+      }}
+    >
+      {message && <p>{message}</p>}
+      <p>已有修改会保留，可查看当前工作区差异后继续任务。</p>
+      {error ? (
+        <p className="inline-error">{error}</p>
+      ) : diff === null ? (
+        <p className="muted">正在加载工作区差异…</p>
+      ) : (
+        <Diff text={diff} />
+      )}
+      <div className="modal-actions">
+        <button
+          className="button primary"
+          disabled={busy || diff === null || !!error}
+          onClick={resume}
+        >
+          {resumeLabel}
+        </button>
+      </div>
+    </Modal>
+  );
+}
 function TicketDevelopmentControls({
   ticket,
   job,
@@ -2503,10 +2567,8 @@ function TicketDevelopmentControls({
   execute: Execute;
 }) {
   const [busy, setBusy] = useState(false),
-    [review, setReview] = useState(''),
-    [diff, setDiff] = useState<string | null>(null),
-    [diffError, setDiffError] = useState(''),
-    [confirmed, setConfirmed] = useState(false);
+    [showDiff, setShowDiff] = useState(false),
+    [review, setReview] = useState('');
   if (
     !job ||
     ticket.purpose !== 'DEVELOPMENT' ||
@@ -2523,6 +2585,7 @@ function TicketDevelopmentControls({
       await execute(async () => {
         try {
           await api(`/api/tickets/${ticket.id}/resume`, 'POST', { confirmChanged });
+          setShowDiff(false);
           setReview('');
         } catch (error) {
           if (
@@ -2530,12 +2593,7 @@ function TicketDevelopmentControls({
             ['WORKSPACE_CHANGED', 'RECOVERY_REVIEW_REQUIRED'].includes(error.code)
           ) {
             setReview(error.message);
-            setConfirmed(false);
-            setDiff(null);
-            setDiffError('');
-            void api<{ diff: string }>(`/api/tickets/${ticket.id}/diff`)
-              .then((value) => setDiff(value.diff))
-              .catch((e) => setDiffError(e instanceof Error ? e.message : 'Diff 加载失败'));
+            setShowDiff(true);
           }
           throw error;
         }
@@ -2568,53 +2626,41 @@ function TicketDevelopmentControls({
         </button>
       )}
       {resumable && (
-        <button
-          className="button primary"
-          disabled={busy || ticket.executionAuthorization !== 'AUTHORIZED'}
-          onClick={() => void resume()}
-        >
-          <Play size={14} />
-          {job.status === 'PAUSED' ? '继续开发' : '恢复开发'}
-        </button>
+        <>
+          <button
+            className="button"
+            disabled={busy}
+            onClick={() => {
+              setReview('');
+              setShowDiff(true);
+            }}
+          >
+            <GitCompareArrows size={14} />
+            查看 Diff
+          </button>
+          <button
+            className="button primary"
+            disabled={busy || ticket.executionAuthorization !== 'AUTHORIZED'}
+            onClick={() => void resume()}
+          >
+            <Play size={14} />
+            {job.status === 'PAUSED' ? '继续开发' : '恢复开发'}
+          </button>
+        </>
       )}
       {job.status === 'PAUSED' && (
         <span className="muted ticket-paused-hint">进度已保留，等待继续</span>
       )}
-      {review && (
-        <Modal
-          title="核对后继续开发"
-          close={() => {
-            if (!busy) setReview('');
-          }}
-        >
-          <p>{review}</p>
-          <p>已有修改会保留。请核对当前工作区差异，再继续原开发任务。</p>
-          {diffError ? (
-            <p className="inline-error">{diffError}</p>
-          ) : diff === null ? (
-            <p className="muted">正在加载工作区差异…</p>
-          ) : (
-            <Diff text={diff} />
-          )}
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={confirmed}
-              disabled={diff === null || !!diffError}
-              onChange={(e) => setConfirmed(e.target.checked)}
-            />
-            已核对 Diff，允许从当前工作区继续
-          </label>
-          <div className="modal-actions">
-            <button
-              className="button primary"
-              disabled={busy || !confirmed || diff === null || !!diffError}
-              onClick={() => void resume(true)}
-            >
-              确认并继续开发
-            </button>
-          </div>
-        </Modal>
+      {showDiff && (
+        <JobDiffDialog
+          job={job}
+          title={review ? '核对后继续开发' : '工作区 Diff'}
+          message={review}
+          close={() => setShowDiff(false)}
+          busy={busy}
+          resumeLabel="确认并继续开发"
+          resume={() => void resume(true)}
+        />
       )}
     </>
   );
@@ -2628,9 +2674,34 @@ function JobControls({
   projectId: string;
   execute: Execute;
 }) {
-  const [confirm, setConfirm] = useState(false);
+  const [showDiff, setShowDiff] = useState(false),
+    [review, setReview] = useState(''),
+    [busy, setBusy] = useState(false);
   if (!job) return null;
   const endpoint = `/api/projects/${projectId}/jobs/${job.id}`;
+  const resume = async (confirmChanged = false) => {
+    setBusy(true);
+    try {
+      await execute(async () => {
+        try {
+          await api(`${endpoint}/resume`, 'POST', { confirmChanged });
+          setShowDiff(false);
+          setReview('');
+        } catch (error) {
+          if (
+            error instanceof ApiError &&
+            ['WORKSPACE_CHANGED', 'RECOVERY_REVIEW_REQUIRED'].includes(error.code)
+          ) {
+            setReview(error.message);
+            setShowDiff(true);
+          }
+          throw error;
+        }
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div className="job-controls">
       <div>
@@ -2643,7 +2714,7 @@ function JobControls({
         {['PENDING', 'RUNNING', 'CLAIMED', 'BLOCKED', 'INTERRUPTING'].includes(job.status) && (
           <button
             className="button"
-            disabled={!job.interruptible || job.status === 'INTERRUPTING'}
+            disabled={busy || !job.interruptible || job.status === 'INTERRUPTING'}
             onClick={() => void execute(() => api(`${endpoint}/pause`, 'POST', {}))}
           >
             <Pause size={14} />
@@ -2652,34 +2723,42 @@ function JobControls({
         )}
         {['PAUSED', 'BLOCKED', 'FAILED'].includes(job.status) && (
           <>
-            <label className="checkbox-label">
-              <input
-                type="checkbox"
-                checked={confirm}
-                onChange={(e) => setConfirm(e.target.checked)}
-              />
-              已核对 Diff，允许从当前工作区恢复
-            </label>
             <button
-              className="button primary"
-              onClick={() =>
-                void execute(() => api(`${endpoint}/resume`, 'POST', { confirmChanged: confirm }))
-              }
+              className="button"
+              disabled={busy}
+              onClick={() => {
+                setReview('');
+                setShowDiff(true);
+              }}
             >
+              <GitCompareArrows size={14} />
+              查看 Diff
+            </button>
+            <button className="button primary" disabled={busy} onClick={() => void resume()}>
               <Play size={14} />
               恢复任务
             </button>
           </>
         )}
-        {!terminal(job.status) && job.status !== 'FAILED' && (
+        {!terminal(job.status) && (
           <button
             className="button danger-ghost"
+            disabled={busy}
             onClick={() => void execute(() => api(`${endpoint}/cancel`, 'POST', {}))}
           >
             取消任务
           </button>
         )}
       </div>
+      {showDiff && (
+        <JobDiffDialog
+          job={job}
+          message={review}
+          close={() => setShowDiff(false)}
+          busy={busy}
+          resume={() => void resume(true)}
+        />
+      )}
     </div>
   );
 }
@@ -2818,6 +2897,33 @@ function ActionsPanel({
     </section>
   );
 }
+function QueueJobTime({ job }: { job: Job }) {
+  const [label, timestamp] =
+    job.status === 'PENDING'
+      ? ['入队时间', job.queuedAt ?? job.createdAt]
+      : ['RUNNING', 'CLAIMED', 'INTERRUPTING'].includes(job.status)
+        ? ['开始执行时间', job.startedAt]
+        : job.status === 'PAUSED'
+          ? ['暂停时间', job.statusChangedAt ?? job.updatedAt]
+          : job.status === 'BLOCKED'
+            ? ['受阻时间', job.statusChangedAt ?? job.updatedAt]
+            : job.status === 'FAILED'
+              ? ['失败时间', job.statusChangedAt ?? job.updatedAt]
+              : ['完成时间', job.finishedAt ?? job.updatedAt];
+  return (
+    <p className="queue-job-time">
+      <Clock3 size={13} />
+      <span>
+        {label}：
+        {typeof timestamp === 'number' ? (
+          <time dateTime={new Date(timestamp).toISOString()}>{formatDateTime(timestamp)}</time>
+        ) : (
+          '未记录'
+        )}
+      </span>
+    </p>
+  );
+}
 function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execute }) {
   const groups = [
     { title: '当前执行', statuses: ['RUNNING', 'CLAIMED', 'INTERRUPTING'] },
@@ -2895,6 +3001,7 @@ function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execut
                     </label>
                   )}
                 </div>
+                <QueueJobTime job={job} />
                 <JobControls job={job} projectId={snapshot.project.id} execute={execute} />
               </div>
             ))}

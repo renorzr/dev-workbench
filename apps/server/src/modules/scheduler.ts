@@ -17,7 +17,7 @@ import {
   type Db,
 } from '@workbench/database';
 import { type Job, type Run, type Workspace } from '@workbench/shared';
-import { id, stamp, emit, DomainError, requireValue, isTerminal } from '@workbench/core';
+import { id, stamp, emit, DomainError, requireValue } from '@workbench/core';
 import { resolve } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { executionReportSchema } from '@workbench/shared';
@@ -1677,6 +1677,7 @@ export class Scheduler {
           })
           .where(eq(jobs.id, jobId))
           .run();
+        emit(this.db, projectId, 'job.blocked', { jobId, error: '中断请求失败' });
         throw error;
       }
     }
@@ -1684,7 +1685,16 @@ export class Scheduler {
   }
   async cancel(projectId: string, jobId: string) {
     const job = this.tasks.job(jobId, projectId);
-    if (isTerminal(job.status)) return job;
+    if (['COMPLETED', 'CANCELLED'].includes(job.status)) return job;
+    if (job.status === 'FAILED') {
+      if (
+        this.active.has(jobId) ||
+        this.db.select().from(projectClaims).where(eq(projectClaims.jobId, jobId)).get() ||
+        this.db.select().from(locks).where(eq(locks.holderJobId, jobId)).get()
+      )
+        throw new DomainError('STILL_ACTIVE', '执行尚未确认停止，请稍后重试取消');
+      return this.tasks.cancelPending(jobId);
+    }
     if (['PENDING', 'PAUSED'].includes(job.status)) return this.tasks.cancelPending(jobId);
     this.cancelling.add(jobId);
     try {
@@ -1980,6 +1990,10 @@ export class Scheduler {
             .set({ status: 'BLOCKED', updatedAt: Date.now() })
             .where(eq(tickets.id, job.targetId))
             .run();
+        emit(this.db, job.projectId, 'job.blocked', {
+          jobId: job.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
   }
