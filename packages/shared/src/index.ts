@@ -114,6 +114,7 @@ export const projectInput = z.object({
   deploymentConfigPath: z.string().min(1).default('.workbench/deploy.json'),
 });
 export const ticketInput = z.object({
+  testScope: z.enum(testScopes).default('TARGETED'),
   title: z.string().trim().min(1).max(200),
   description: z.string().trim().min(1).max(30000),
   executionAuthorization: z.enum(['REQUIRES_APPROVAL', 'AUTHORIZED']).default('REQUIRES_APPROVAL'),
@@ -267,6 +268,7 @@ export interface Ticket {
   status: TicketStatus;
   purpose: string;
   executionAuthorization: string;
+  testScope?: TestScope;
   createdFromConversationId: string | null;
   currentPlanId: string | null;
   currentResultId?: string | null;

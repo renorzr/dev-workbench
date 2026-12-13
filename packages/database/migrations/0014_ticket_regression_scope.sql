@@ -1,0 +1,1 @@
+ALTER TABLE `tickets` ADD `test_scope` text DEFAULT 'TARGETED' NOT NULL;

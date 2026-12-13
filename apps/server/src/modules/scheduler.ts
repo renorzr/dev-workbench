@@ -31,6 +31,8 @@ import {
   needsDiagnosticFollowup,
   diagnosticPrompt,
   actionTestInstructions,
+  ticketTestInstructions,
+  validateTicketReport,
   validateActionReport,
   executionOutputSchema,
   executionResumeInstructions,
@@ -523,6 +525,14 @@ export class Scheduler {
           ? this.tasks.ticket(job.targetId)
           : this.tasks.action(job.targetId);
       const action = job.jobType === 'ACTION' ? this.tasks.action(job.targetId) : null;
+      const ticket = 'currentResultId' in target ? target : null;
+      const ticketPolicy = ticket
+        ? {
+            type: 'TICKET',
+            scope: ticket.testScope,
+            willDeploy: this.deployments.required(job.projectId),
+          }
+        : null;
       const testPolicy = action?.testScope
         ? {
             scope: action.testScope,
@@ -535,13 +545,13 @@ export class Scheduler {
               (!!action.integrationContext && this.deployments.required(job.projectId)),
           }
         : null;
-      if (testPolicy)
+      if (testPolicy || ticketPolicy)
         this.db
           .update(runs)
           .set({
             resumeContext: {
               ...this.db.select().from(runs).where(eq(runs.id, run.id)).get()?.resumeContext,
-              testPolicy,
+              testPolicy: testPolicy ?? ticketPolicy,
               ...(action?.validationSnapshot
                 ? { validationSnapshot: action.validationSnapshot }
                 : {}),
@@ -573,12 +583,29 @@ export class Scheduler {
             ? '本轮只验证已预览的工作区源码版本；不得同步或合并其他分支，不产生新源码提交。'
             : '按本维护目标使用当前工作区；不因通用交付流程额外同步、合并或切换分支。用户明确要求的同步或提交按本次任务执行。';
       const scopedSourceRequirements =
-        testPolicy && action?.integrationContext
+        ticketPolicy || (testPolicy && action?.integrationContext)
           ? sourceRequirements.replace(
               '解决冲突后测试整合版本',
               '解决冲突后按用户选择的回归范围处理（NONE 不执行回归测试）',
             )
           : sourceRequirements;
+      let evidence = '';
+      if (ticket?.currentResultId) {
+        const baseline = new Dependencies(this.db).result(ticket.currentResultId);
+        const prior = this.db
+          .select({ report: runs.report })
+          .from(runs)
+          .where(and(eq(runs.id, baseline.runId), eq(runs.ticketId, ticket.id)))
+          .get();
+        evidence =
+          '上次交付基线：' +
+          JSON.stringify({
+            commit: baseline.commit,
+            runId: baseline.runId,
+            tests: prior?.report?.tests,
+            coverage: prior?.report?.coverage,
+          }).slice(0, 10000);
+      }
       const basePrompt = `你是当前任务的${job.executionMode === 'READ_ONLY' ? '只读调查者' : 'Developer'}，执行模式 ${job.executionMode}。按下述目录规则工作，不自动合并或推送，不创建子 Agent，不操作工作台数据库或调度。\n${fileContext}\n任务 ${job.id} (${job.jobType})：\n${'title' in target ? target.title : ''}\n${target.description}\n固定上游成果：${JSON.stringify(workspace.dependencyInputs ?? {})}。${Object.values(
         workspace.dependencyInputs ?? {},
       )
@@ -588,7 +615,7 @@ export class Scheduler {
         })
         .join(
           '; ',
-        )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${answerContext}\n${executionInstructions}${testPolicy ? '\n' + actionTestInstructions(testPolicy) : ''}`;
+        )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${ticketPolicy && !ticketPolicy.willDeploy ? '本项目不自动部署。' : testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${answerContext}\n${executionInstructions}${ticketPolicy ? '\n' + evidence + '\n' + ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? '\n' + actionTestInstructions(testPolicy) : ''}`;
       let prompt = basePrompt;
       for (let round = 0; ; round++) {
         if (this.closing) throw new Error('工作台正在关闭，停止执行');
@@ -601,7 +628,7 @@ export class Scheduler {
           cwd: workspace.path,
           threadId: run.threadId ?? undefined,
           tools: [questionTool],
-          outputSchema: executionOutputSchema(!!testPolicy),
+          outputSchema: executionOutputSchema(!!testPolicy || !!ticketPolicy),
           prompt,
         });
         const currentAfter = this.tasks.job(job.id);
@@ -621,11 +648,13 @@ export class Scheduler {
         let report = executionReportSchema.parse(
           JSON.parse(result.text.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')),
         );
-        report = validateActionReport(
-          report,
-          action?.testScope ?? null,
-          action?.validationOnly ?? false,
-        );
+        report = ticketPolicy
+          ? validateTicketReport(report, ticketPolicy.scope)
+          : validateActionReport(
+              report,
+              action?.testScope ?? null,
+              action?.validationOnly ?? false,
+            );
         if (
           action?.validationSnapshot &&
           report.outcome === 'COMPLETED' &&
@@ -647,7 +676,19 @@ export class Scheduler {
             this.db
               .select()
               .from(runs)
-              .where(and(eq(runs.id, reference.runId), eq(runs.projectId, job.projectId)))
+              .where(
+                and(
+                  eq(runs.id, reference.runId),
+                  eq(runs.projectId, job.projectId),
+                  ticket
+                    ? and(
+                        eq(runs.ticketId, ticket.id),
+                        eq(runs.role, 'DEVELOPER'),
+                        sql`${runs.createdAt} < ${run.createdAt}`,
+                      )
+                    : undefined,
+                ),
+              )
               .get(),
           );
           if (valid.length !== report.coverage.references.length)

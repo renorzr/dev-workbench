@@ -1,5 +1,6 @@
+import { RegressionScope } from './RegressionScope';
 import { useState } from 'react';
-import type { Message } from '@workbench/shared';
+import type { Message, TestScope } from '@workbench/shared';
 import { RenderMarkdown } from './MarkdownContent';
 
 export function TicketBatchCard({
@@ -8,17 +9,18 @@ export function TicketBatchCard({
   openTicket,
 }: {
   message: Message;
-  create: (authorized: boolean) => Promise<void>;
+  create: (authorized: boolean, scope: TestScope) => Promise<void>;
   openTicket: (id: string) => void;
 }) {
   const batch = message.ticketDraftBatch!;
   const created = batch.tickets.every((t) => t.ticketId);
   const [pending, setPending] = useState(false);
+  const [testScope, setTestScope] = useState<TestScope>('TARGETED');
   const submit = async (authorized: boolean) => {
     if (pending || created) return;
     setPending(true);
     try {
-      await create(authorized);
+      await create(authorized, testScope);
     } finally {
       setPending(false);
     }
@@ -62,6 +64,7 @@ export function TicketBatchCard({
           <p className="draft-note">
             点击后程序一次性创建全部 Ticket 及依赖。未授权时只分析方案；授权后按依赖自动执行。
           </p>
+          <RegressionScope ticket value={testScope} onChange={setTestScope} disabled={pending} />
           <div className="draft-actions">
             <button
               className="button"

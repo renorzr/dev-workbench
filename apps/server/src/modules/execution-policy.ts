@@ -59,15 +59,49 @@ export type ActionTestPolicy = {
   willDeploy: boolean;
   integration?: boolean;
 };
+function scopeInstructions(scope: TestScope): string {
+  return scope === 'NONE'
+    ? '用户明确选择不回归：不运行回归测试，不追加语法、类型、单测、冒烟或全量测试命令，不因项目默认测试流程自行升级。仅完成本次授权操作及必要的 Git 合并、冲突、依赖和版本一致性核验；这些核验写入 coverage.covered，tests 可以为空。必须在 omitted 中如实列出未运行回归及用户选择的原因，不得声称测试通过。Backend 部署配方中必需的构建与站点验证仍按配方执行。'
+    : scope === 'MINIMAL'
+      ? '只做直接相关的语法、类型、配置检查及目标行为冒烟。文档、忽略规则或纯配置说明不需要业务构建、飞行测试或全量回归。不能因项目存在全套测试就全部运行。'
+      : scope === 'TARGETED'
+        ? '先查看实际改动及直接依赖，运行受影响模块的定向检查。同步主分支若仅涉及文档、忽略规则等，不重跑业务全测。涉及核心逻辑或冲突解决时，扩大到相关模块；超出本次范围的全量回归、长时间实飞等列为后续补测建议，不自动升级为全量。'
+        : '执行项目约定的全量回归，明确列出覆盖的测试集。不得自行降级为定向或最小验证。长时间实飞、挂机、外部付费等额外场景须在本次任务明确纳入，否则列为范围之外的检查，不擅自追加。';
+}
+export function ticketTestInstructions(scope: TestScope, willDeploy: boolean) {
+  return `Ticket 验证策略（本轮选择优先于旧方案、项目默认流程和历史报告）：
+本次验证范围：${scope}（${testScopeLabels[scope]}）
+- ${scopeInstructions(scope)}
+- 先列明改动、受影响模块及验证依据。返修以上次交付提交为基线，区分本轮修改和同步引入的变更。检查命令实际选集，非 FULL 时若自动退回全量则改用定向命令。仅 FULL 允许全量回归，并说明触发依据。
+- 恢复或返修先对照已有报告和工作区日志，检查源码、依赖、配置、资源及测试输入。仍适用的已通过检查不重复执行，写入 references 并注明证据及适用原因。历史参考不算本轮实测，不得替代 FULL 要求。证据不足时按本轮范围补测。
+- 失败先定位并单项复测。无关文档或图集链接改动不得中断或重启已有回归。长流程仅运行本轮范围内用户明确要求的场景，优先使用有效检查点，保留明确要求的完整流程。记录耗时和重跑依据。
+- ${willDeploy ? 'Backend 会执行必需构建和站点验证，不提前重复，诊断确需时说明原因。' : '本项目不自动部署，不额外启动部署流程。'}
+- coverage 必填，scope 如实记录实际范围，reason 说明依据，covered 列实际覆盖，omitted 列未测项和原因，必需但未完成的标 required=true，references 只引用本 Ticket 可核实的历史 runId。tests 只列本轮执行，未运行的可选项放 omitted。`;
+}
+export function validateTicketReport(report: ExecutionReport, scope: TestScope) {
+  if (report.outcome !== 'COMPLETED') return report;
+  const actual = report.coverage?.scope;
+  const order: TestScope[] = ['NONE', 'MINIMAL', 'TARGETED', 'FULL'];
+  if (
+    !actual ||
+    order.indexOf(actual) > order.indexOf(scope) ||
+    (scope === 'NONE' && report.tests.length > 0) ||
+    (scope !== 'NONE' && actual === 'NONE') ||
+    report.tests.some((t) => t.result === 'FAILED')
+  )
+    return {
+      ...report,
+      outcome: 'FAILED' as const,
+      summary: '测试报告与 Ticket 回归范围不符或仍有失败项',
+      diagnostics: [
+        ...report.diagnostics,
+        `所选范围 ${scope}，报告范围 ${actual ?? '缺失'}。请核对证据，不重复已完成的检查。`,
+      ],
+    };
+  return validateActionReport(report, scope, false);
+}
 export function actionTestInstructions(policy: ActionTestPolicy) {
-  const scope =
-    policy.scope === 'NONE'
-      ? '用户明确选择不回归：不运行回归测试，不追加语法、类型、单测、冒烟或全量测试命令，不因项目默认测试流程自行升级。仅完成本次授权操作及必要的 Git 合并、冲突、依赖和版本一致性核验；这些核验写入 coverage.covered，tests 可以为空。必须在 omitted 中如实列出未运行回归及用户选择的原因，不得声称测试通过。Backend 部署配方中必需的构建与站点验证仍按配方执行。'
-      : policy.scope === 'MINIMAL'
-        ? '只做直接相关的语法、类型、配置检查及目标行为冒烟。文档、忽略规则或纯配置说明不需要业务构建、飞行测试或全量回归。不能因项目存在全套测试就全部运行。'
-        : policy.scope === 'TARGETED'
-          ? '先查看实际改动及直接依赖，运行受影响模块的定向检查。同步主分支若仅涉及文档、忽略规则等，不重跑业务全测。涉及核心逻辑或冲突解决时，扩大到相关模块；超出本次范围的全量回归、长时间实飞等列为后续补测建议，不自动升级为全量。'
-          : '执行项目约定的全量回归，明确列出覆盖的测试集。不得自行降级为定向或最小验证。长时间实飞、挂机、外部付费等额外场景须在本次任务明确纳入，否则列为范围之外的检查，不擅自追加。';
+  const scope = scopeInstructions(policy.scope);
   return `Action 验证策略（本轮明确范围，通用交付描述不扩大此范围）：
 本次验证范围：${policy.scope}（${testScopeLabels[policy.scope]}）
 - ${scope}

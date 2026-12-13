@@ -172,6 +172,7 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
     const body = z
       .object({
         draftId: z.string().min(1),
+        testScope: z.enum(testScopes).optional(),
         executionAuthorization: z.enum(['REQUIRES_APPROVAL', 'AUTHORIZED']),
       })
       .strict()
@@ -181,12 +182,14 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
       param(request, 'messageId'),
       body.draftId,
       body.executionAuthorization,
+      body.testScope,
     );
   });
   app.post('/api/conversations/:id/messages/:messageId/tickets', async (request) => {
     const body = z
       .object({
         draftId: z.string().min(1),
+        testScope: z.enum(testScopes).optional(),
         executionAuthorization: z.enum(['REQUIRES_APPROVAL', 'AUTHORIZED']),
       })
       .strict()
@@ -196,6 +199,7 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
       param(request, 'messageId'),
       body.draftId,
       body.executionAuthorization,
+      body.testScope,
     );
   });
   app.get('/api/projects/:projectId/tickets', async (request) => {
@@ -365,12 +369,19 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
     return updated;
   });
   app.post('/api/tickets/:id/approve', async (request) => {
-    const body = z.object({ planId: z.string().min(1) }).parse(request.body);
-    return w.tasks.approve(param(request, 'id'), body.planId);
+    const body = z
+      .object({ planId: z.string().min(1), testScope: z.enum(testScopes).optional() })
+      .parse(request.body);
+    return w.tasks.approve(param(request, 'id'), body.planId, body.testScope);
   });
   app.post('/api/tickets/:id/request-changes', async (request) => {
-    const body = z.object({ feedback: z.string().trim().min(1).max(10000) }).parse(request.body);
-    return w.tasks.requestChanges(param(request, 'id'), body.feedback);
+    const body = z
+      .object({
+        feedback: z.string().trim().min(1).max(10000),
+        testScope: z.enum(testScopes).optional(),
+      })
+      .parse(request.body);
+    return w.tasks.requestChanges(param(request, 'id'), body.feedback, body.testScope);
   });
   app.post('/api/tickets/:id/analyze', async (request) => {
     const ticket = w.tasks.ticket(param(request, 'id'));

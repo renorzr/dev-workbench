@@ -20,6 +20,7 @@ import {
   actionInput,
   planContentSchema,
   type PlanContent,
+  type TestScope,
   ticketBatchInput,
 } from '@workbench/shared';
 import {
@@ -73,6 +74,7 @@ export class Tasks {
       title: parsed.title,
       description: parsed.description,
       executionAuthorization: parsed.executionAuthorization,
+      testScope: parsed.testScope,
       createdFromConversationId: conv,
       ...stamp(),
     };
@@ -190,6 +192,7 @@ export class Tasks {
     messageId: string,
     draftId: string,
     executionAuthorization: 'REQUIRES_APPROVAL' | 'AUTHORIZED',
+    testScope: TestScope = 'TARGETED',
   ) {
     let created = false;
     const result = this.db.transaction(
@@ -223,6 +226,7 @@ export class Tasks {
               title: d.title,
               description: d.description,
               conversationId,
+              testScope,
               executionAuthorization,
             }).id,
           ]),
@@ -292,6 +296,7 @@ export class Tasks {
     messageId: string,
     draftId: string,
     executionAuthorization: 'REQUIRES_APPROVAL' | 'AUTHORIZED',
+    testScope: TestScope = 'TARGETED',
   ) {
     let created = false;
     const ticket = this.db.transaction(
@@ -324,6 +329,7 @@ export class Tasks {
           title: draft.title,
           description: draft.description,
           conversationId,
+          testScope,
           executionAuthorization,
         });
         tx.update(messages)
@@ -436,7 +442,13 @@ export class Tasks {
       .where(eq(plans.id, this.ticket(ticketId).currentPlanId!))
       .get()!;
   }
-  private approveIn(db: Db, ticketId: string, planId: string, source: string) {
+  private approveIn(
+    db: Db,
+    ticketId: string,
+    planId: string,
+    source: string,
+    testScope?: TestScope,
+  ) {
     const ticket = requireValue(db.select().from(tickets).where(eq(tickets.id, ticketId)).get());
     if (ticket.purpose !== 'DEVELOPMENT')
       throw new DomainError('INTERACTION_ONLY', '交互 Ticket 不进入开发队列');
@@ -447,6 +459,8 @@ export class Tasks {
       .from(jobs)
       .where(eq(jobs.activeKey, `TICKET:${ticketId}`))
       .get();
+    if (active && testScope && ticket.testScope !== testScope)
+      throw new DomainError('SCOPE_LOCKED', '已入队任务的回归范围已锁定');
     if (active) return active;
     if (!['AWAITING_APPROVAL', 'PLAN_READY', 'APPROVED'].includes(ticket.status))
       throw new DomainError('INVALID_STATE', '当前 Ticket 不能审批入队');
@@ -466,7 +480,12 @@ export class Tasks {
       .where(eq(plans.id, plan.id))
       .run();
     db.update(tickets)
-      .set({ status: 'QUEUED', executionAuthorization: 'AUTHORIZED', updatedAt: Date.now() })
+      .set({
+        status: 'QUEUED',
+        executionAuthorization: 'AUTHORIZED',
+        testScope: testScope ?? ticket.testScope,
+        updatedAt: Date.now(),
+      })
       .where(eq(tickets.id, ticketId))
       .run();
     const job = {
@@ -483,12 +502,14 @@ export class Tasks {
     emit(db, ticket.projectId, 'queue.updated', { jobId: job.id });
     return db.select().from(jobs).where(eq(jobs.id, job.id)).get()!;
   }
-  approve(ticketId: string, planId: string) {
-    const job = this.db.transaction((tx) => this.approveIn(tx, ticketId, planId, 'USER'));
+  approve(ticketId: string, planId: string, testScope?: TestScope) {
+    const job = this.db.transaction((tx) =>
+      this.approveIn(tx, ticketId, planId, 'USER', testScope),
+    );
     this.onQueued?.(job.projectId);
     return job;
   }
-  requestChanges(ticketId: string, feedback: string) {
+  requestChanges(ticketId: string, feedback: string, testScope: TestScope = 'TARGETED') {
     if (
       this.db
         .select()
@@ -523,10 +544,10 @@ export class Tasks {
           .where(eq(plans.id, ticket.currentPlanId))
           .run();
       tx.update(tickets)
-        .set({ status: 'CHANGES_REQUESTED', updatedAt: Date.now() })
+        .set({ status: 'CHANGES_REQUESTED', testScope, updatedAt: Date.now() })
         .where(eq(tickets.id, ticketId))
         .run();
-      emit(tx, ticket.projectId, 'ticket.changes_requested', { ticketId, feedback });
+      emit(tx, ticket.projectId, 'ticket.changes_requested', { ticketId, feedback, testScope });
     });
     this.onTicketCreated?.(ticketId);
     return this.ticket(ticketId);

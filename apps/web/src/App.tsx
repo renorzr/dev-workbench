@@ -1,3 +1,4 @@
+import { RegressionScope } from './RegressionScope';
 import { useState, useEffect, useRef, useCallback, type ReactNode, type FormEvent } from 'react';
 import {
   Activity,
@@ -1044,7 +1045,7 @@ function Chat({
     void send(message);
     refreshHistory.current();
   };
-  const createDraftTicket = async (message: Message, authorized: boolean) => {
+  const createDraftTicket = async (message: Message, authorized: boolean, testScope: TestScope) => {
     const draft = message.ticketDraftBatch ?? message.ticketDraft;
     if (!draft) return;
     await execute(
@@ -1054,6 +1055,7 @@ function Chat({
           'POST',
           {
             draftId: draft.id,
+            testScope,
             executionAuthorization: authorized ? 'AUTHORIZED' : 'REQUIRES_APPROVAL',
           },
         );
@@ -1210,14 +1212,14 @@ function Chat({
                   {m.ticketDraft && (
                     <TicketDraftCard
                       message={m}
-                      create={(authorized) => createDraftTicket(m, authorized)}
+                      create={(authorized, scope) => createDraftTicket(m, authorized, scope)}
                       openTicket={openTicket}
                     />
                   )}
                   {m.ticketDraftBatch && (
                     <TicketBatchCard
                       message={m}
-                      create={(authorized) => createDraftTicket(m, authorized)}
+                      create={(authorized, scope) => createDraftTicket(m, authorized, scope)}
                       openTicket={openTicket}
                     />
                   )}
@@ -1311,16 +1313,17 @@ function TicketDraftCard({
   openTicket,
 }: {
   message: Message;
-  create: (authorized: boolean) => Promise<void>;
+  create: (authorized: boolean, scope: TestScope) => Promise<void>;
   openTicket: (id: string) => void;
 }) {
   const [pending, setPending] = useState(false);
   const draft = message.ticketDraft!;
+  const [testScope, setTestScope] = useState<TestScope>('TARGETED');
   const submit = async (authorized: boolean) => {
     if (pending || draft.ticketId) return;
     setPending(true);
     try {
-      await create(authorized);
+      await create(authorized, testScope);
     } finally {
       setPending(false);
     }
@@ -1353,6 +1356,7 @@ function TicketDraftCard({
           <p className="draft-note">
             选择后才创建 Ticket。普通创建先分析方案，授权创建会在方案生成后自动开发。
           </p>
+          <RegressionScope ticket value={testScope} onChange={setTestScope} disabled={pending} />
           <div className="draft-actions">
             <button
               className="button"
@@ -1673,6 +1677,12 @@ function TicketDetail({
   const [loaded, setLoaded] = useState(false);
   const [tab, setTab] = useState('discussion');
   const [feedback, setFeedback] = useState('');
+  const [revisionScope, setRevisionScope] = useState<TestScope>('TARGETED');
+  const [approvalScope, setApprovalScope] = useState<TestScope>(ticket.testScope ?? 'TARGETED');
+  useEffect(() => {
+    setRevisionScope('TARGETED');
+    setApprovalScope(ticket.testScope ?? 'TARGETED');
+  }, [ticket.id, ticket.currentPlanId, ticket.testScope]);
   const [preview, setPreview] = useState(false);
   const [sending, setSending] = useState(false);
   const [answer, setAnswer] = useState('');
@@ -1806,6 +1816,7 @@ function TicketDetail({
           if (revise)
             await api(`/api/tickets/${ticket.id}/request-changes`, 'POST', {
               feedback: feedback.trim(),
+              testScope: revisionScope,
             });
           else await api(`/api/tickets/${ticket.id}/comments`, 'POST', { body: feedback.trim() });
           setFeedback('');
@@ -2056,6 +2067,17 @@ function TicketDetail({
                   发表评论仅记录讨论；提交修改意见会由 Monitor 回复并修订方案。
                   {!canRevise && '当前状态暂不能修订方案。'}
                 </p>
+                {canRevise && (
+                  <fieldset>
+                    <legend>提交修改意见时使用</legend>
+                    <RegressionScope
+                      ticket
+                      value={revisionScope}
+                      onChange={setRevisionScope}
+                      disabled={sending}
+                    />
+                  </fieldset>
+                )}
                 <div className="issue-composer-actions">
                   <button className="button" disabled={sending || !feedback.trim()}>
                     发表评论
@@ -2147,12 +2169,23 @@ function TicketDetail({
                 ? '当前 Ticket 可按方案进入开发队列。'
                 : '方案分析完成后，由你明确批准开发。'}
             </p>
+            {ticket.status === 'AWAITING_APPROVAL' && current ? (
+              <RegressionScope ticket value={approvalScope} onChange={setApprovalScope} />
+            ) : (
+              ticket.purpose === 'DEVELOPMENT' && (
+                <p>回归范围 · {regressionScopeLabels[ticket.testScope ?? 'TARGETED']}</p>
+              )
+            )}
             {ticket.status === 'AWAITING_APPROVAL' && current && (
               <button
                 className="button primary"
                 onClick={() =>
                   void execute(
-                    () => api(`/api/tickets/${ticket.id}/approve`, 'POST', { planId: current.id }),
+                    () =>
+                      api(`/api/tickets/${ticket.id}/approve`, 'POST', {
+                        planId: current.id,
+                        testScope: approvalScope,
+                      }),
                     '已授权并入队',
                   )
                 }
@@ -3406,6 +3439,7 @@ function TicketForm({
   const [title, setTitle] = useState(''),
     [description, setDescription] = useState(''),
     [authorized, setAuthorized] = useState(false),
+    [testScope, setTestScope] = useState<TestScope>('TARGETED'),
     [busy, setBusy] = useState(false);
   return (
     <Modal title="创建研发 Ticket" close={close}>
@@ -3416,6 +3450,7 @@ function TicketForm({
           await submit({
             title,
             description,
+            testScope,
             executionAuthorization: authorized ? 'AUTHORIZED' : 'REQUIRES_APPROVAL',
           });
           setBusy(false);
@@ -3441,6 +3476,7 @@ function TicketForm({
             placeholder="说明预期行为、背景和完成标准…"
           />
         </label>
+        <RegressionScope ticket value={testScope} onChange={setTestScope} disabled={busy} />
         <label className="authorization-option">
           <input
             type="checkbox"
@@ -3658,6 +3694,7 @@ function ActionForm({
             </select>
           </label>
         )}
+        <RegressionScope ticket value={testScope} onChange={setTestScope} disabled={busy} />
         <label className="authorization-option">
           <input
             type="checkbox"

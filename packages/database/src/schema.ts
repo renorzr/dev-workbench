@@ -86,6 +86,10 @@ export const tickets = sqliteTable('tickets', {
   description: text('description').notNull(),
   status: text('status').$type<TicketStatus>().notNull().default('CREATED'),
   purpose: text('purpose').notNull().default('DEVELOPMENT'),
+  testScope: text('test_scope')
+    .$type<'NONE' | 'MINIMAL' | 'TARGETED' | 'FULL'>()
+    .notNull()
+    .default('TARGETED'),
   executionAuthorization: text('execution_authorization').notNull().default('REQUIRES_APPROVAL'),
   createdFromConversationId: text('conversation_id').references(() => conversations.id),
   currentPlanId: text('current_plan_id'),
