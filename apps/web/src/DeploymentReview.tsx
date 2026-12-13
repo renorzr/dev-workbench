@@ -60,9 +60,11 @@ export function DeploymentStateBadge({
 export function SwitchTicketDeployment({
   candidate,
   projectId,
+  compact = false,
 }: {
   candidate: DeploymentReview['candidates'][number];
   projectId: string;
+  compact?: boolean;
 }) {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
@@ -101,6 +103,7 @@ export function SwitchTicketDeployment({
     <div className="deployment-switch-control">
       {candidate.mode === 'PREPARE' && (
         <RegressionScope
+          compact={compact}
           value={pending ? (pending.testScope ?? '') : testScope}
           onChange={setTestScope}
           disabled={busy || !!pending}
@@ -126,14 +129,22 @@ export function SwitchTicketDeployment({
                 ? '重新验证并部署此 Ticket'
                 : '切换到此 Ticket'}
       </button>
-      {candidate.mode !== 'CURRENT' && <p className="muted">{candidate.reason}</p>}
+      {candidate.mode !== 'CURRENT' &&
+        (compact ? (
+          <details>
+            <summary>切换说明</summary>
+            <p className="muted">{candidate.reason}</p>
+          </details>
+        ) : (
+          <p className="muted">{candidate.reason}</p>
+        ))}
       {destination && (candidate.mode !== 'CURRENT' || pending) && (
         <p role="status">
           切换任务：
           <a href={`/projects/${projectId}/actions/${destination}`}>
             A-{destination.slice(0, 8).toUpperCase()}
           </a>
-          。发布与站点校验通过后才生效。
+          {!compact && '。发布完成后生效。'}
         </p>
       )}
       {error && (

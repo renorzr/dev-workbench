@@ -168,44 +168,43 @@ export function TicketAcceptance({
           {error}
         </p>
       )}
-      {detail?.commit && (
-        <p>
-          成果提交 <code className="acceptance-sha">{detail.commit}</code>
-        </p>
-      )}
       {record?.status === 'PENDING' && (
-        <p role="status">
-          已确认验收。当前 Git 操作或资源维护结束后，工作台会自动合入。
-        </p>
+        <p role="status">已确认验收。当前 Git 操作或资源维护结束后，工作台会自动合入。</p>
       )}
       {record?.status === 'REGISTERING' && <p role="status">程序正在将固定成果合入默认分支…</p>}
-      {record?.deploymentId && (
-        <p className="muted">
-          验收依据：部署版本 <code>{record.deploymentId.slice(0, 8).toUpperCase()}</code>
-          ，固定版本不随站点切换变化。
-        </p>
-      )}
       {record?.status === 'FAILED' && (
         <p className="error-text" role="alert">
-          验收提交失败：{record.error}。处理后可重试，Ticket 尚未验收完成。
+          验收提交失败 · {record.error}
         </p>
       )}
-      {confirmedVersion && (
-        <p className="muted">已保留此前确认的固定版本，问题处理后可直接重试，无需切回原站点。</p>
-      )}
       {record?.status === 'COMPLETED' && (
-        <>
-          <p>已验收 · 本机用户 · {record.finishedAt ? formatDateTime(record.finishedAt) : ''}</p>
-          <p>
-            验收分支{' '}
-            <code className="acceptance-sha">{record.ref.replace(/^refs\/heads\//, '')}</code>
-          </p>
-          {detail?.registrationValid === false && (
-            <p className="error-text" role="alert">
-              验收分支已缺失或被修改，请检查 Git 仓库；历史验收记录保留。
+        <p>已验收{record.finishedAt ? ' · ' + formatDateTime(record.finishedAt) : ''}</p>
+      )}
+      {detail?.registrationValid === false && (
+        <p className="error-text" role="alert">
+          验收分支已缺失或变更。
+        </p>
+      )}
+      {(detail?.commit || record?.ref || record?.deploymentId) && (
+        <details>
+          <summary>成果与验收记录</summary>
+          {detail?.commit && (
+            <p>
+              成果 <code className="acceptance-sha">{detail.commit}</code>
             </p>
           )}
-        </>
+          {record?.deploymentId && (
+            <p>
+              验收部署 <code>{record.deploymentId.slice(0, 8).toUpperCase()}</code>
+            </p>
+          )}
+          {record?.status === 'COMPLETED' && (
+            <p>
+              验收分支{' '}
+              <code className="acceptance-sha">{record.ref.replace(/^refs\/heads\//, '')}</code>
+            </p>
+          )}
+        </details>
       )}
       {ticket.status === 'DONE' && detail && !record && (
         <p className="muted">
@@ -215,21 +214,21 @@ export function TicketAcceptance({
             : '缺少固定成果，请核对原工作区后重新验证。'}
         </p>
       )}
-      {detail && (
+      {detail && (detail.resultId || detail.workspace.changed || detail.mainline.dirty) && (
         <div className="mainline-status">
           <p>
             {detail.mainline.state === 'INCLUDED'
               ? '默认分支已包含此提交'
               : detail.mainline.state === 'FAST_FORWARD'
-                ? `默认分支 ${detail.mainline.branch} 尚未包含此提交，可直接合入。`
+                ? `${detail.mainline.branch} 可直接合入`
                 : detail.mainline.state === 'DIVERGED'
-                  ? `默认分支 ${detail.mainline.branch} 已有其他改动，需要同步并重新验证。`
-                  : '默认分支包含情况暂时无法确认'}
+                  ? `需同步 ${detail.mainline.branch}`
+                  : '默认分支状态未确认'}
           </p>
           {detail.mainline.error && <p className="error-text">{detail.mainline.error}</p>}
           {detail.mainline.dirty && (
             <p className={detail.mainline.state === 'INCLUDED' ? 'muted' : 'error-text'}>
-              主分支工作区存在未提交修改。可查看并另行处理；这些修改不会混入固定成果。
+              主分支有未提交修改。
             </p>
           )}
           {detail.mainline.dirty && <MainlineWorkspaceChanges projectId={project.id} />}
@@ -295,10 +294,7 @@ export function TicketAcceptance({
           </div>
           {detail.workspace.changed && ['REVIEW', 'DONE'].includes(ticket.status) && (
             <div className="workspace-changes">
-              <p>
-                工作区有未纳入当前成果的新修改。当前验收仅使用固定成果；要纳入新修改，请先查看差异并重新验证。
-              </p>
-              <pre className="mainline-files">{detail.workspace.files}</pre>
+              <p>工作区有未纳入当前成果的新修改。</p>
               <button
                 className="button"
                 disabled={busy}
@@ -315,6 +311,7 @@ export function TicketAcceptance({
               </button>
               {changes && (
                 <>
+                  <pre className="mainline-files">{detail.workspace.files}</pre>
                   <pre className="mainline-diff">
                     {changes.diff || '文件内容相同，工作区提交或暂存状态与固定成果不同。'}
                   </pre>
@@ -342,10 +339,8 @@ export function TicketAcceptance({
         <p className="muted">等待生成经过验证的固定成果后即可验收。</p>
       )}
       {!!unaccepted.length && (
-        <div className="dependency-wait" role="status">
-          <p>
-            此成果包含 {unaccepted.length} 项尚未验收的上游。验收本 Ticket 后，上游仍需分别验收。
-          </p>
+        <details className="dependency-wait">
+          <summary>{unaccepted.length} 项尚未验收的上游</summary>
           <ul>
             {unaccepted.map((input) => (
               <li key={input.ticketId}>
@@ -356,12 +351,7 @@ export function TicketAcceptance({
               </li>
             ))}
           </ul>
-        </div>
-      )}
-      {!record && ticket.status === 'REVIEW' && (
-        <p className="muted">
-          验收将固定成果合入项目默认分支，成功后标记完成。需要整合其他改动时，先同步并重新验证。
-        </p>
+        </details>
       )}
     </section>
   );

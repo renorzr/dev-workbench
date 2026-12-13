@@ -67,6 +67,12 @@ test('marks the live Ticket in the list and switches shared preview without acce
     );
   await page.screenshot({ path: 'artifacts/browser/deployment-review-switch.png', fullPage: true });
   await page.goto(`/projects/${f.project.id}/tickets/${f.second.id}`);
+  const sidebar = page.getByRole('complementary', { name: 'Ticket 信息' });
+  for (const name of ['本地部署', '验收与 Git 提交', 'Ticket 依赖'])
+    await expect(sidebar.getByRole('region', { name, exact: true })).toBeVisible();
+  const accept = sidebar.getByRole('button', { name: '验收完成', exact: true });
+  await expect(accept).toBeVisible();
+  expect((await accept.boundingBox())!.height).toBeLessThanOrEqual(32);
   const panel = page.getByRole('region', { name: '本地部署', exact: true });
   await expect(panel.getByRole('button', { name: '切换到此 Ticket', exact: true })).toBeVisible();
   await panel.getByRole('button', { name: '切换到此 Ticket', exact: true }).click();

@@ -202,9 +202,9 @@ export function DeploymentPanel({
           )}
       </div>
       {latest?.status === 'RUNNING' && <DeploymentTiming record={latest} />}
-      {deploymentReview?.current && (
+      {deploymentReview?.current && deploymentReview.current.ticketId !== ticket.id && (
         <p className="deployment-owner">
-          站点当前生效：
+          生效版本
           <a href={`/projects/${project.id}/tickets/${deploymentReview.current.ticketId}`}>
             T-{deploymentReview.current.ticketId.slice(0, 8).toUpperCase()} ·{' '}
             {deploymentReview.current.ticketTitle}
@@ -217,48 +217,40 @@ export function DeploymentPanel({
         </p>
       )}
       {ticket.status === 'REVIEW' && candidate && candidate.mode !== 'CURRENT' && (
-        <SwitchTicketDeployment candidate={candidate} projectId={project.id} />
+        <SwitchTicketDeployment compact candidate={candidate} projectId={project.id} />
       )}
-      {current && !currentResultMatches && (
-        <p className="amber-text">本站点显示此 Ticket 的历史成果，尚未部署最新待验收版本。</p>
-      )}
+      {current && !currentResultMatches && <p className="amber-text">旧成果生效，尚未部署最新待验收版本。</p>}
       {current ? (
         <p>
           <a className="button primary" href={reviewUrl!.href} target="_blank" rel="noreferrer">
             <ExternalLink size={14} />
             {currentResultMatches ? '打开验收页面' : '查看当前历史版本'}
           </a>
-          <span className="muted">
-            {' '}
-            部署 {current.id.slice(0, 8).toUpperCase()} · {formatDateTime(current.createdAt)}
-          </span>
           {current.verifyEnabled === false && <span className="muted"> · 未启用站点验证</span>}
         </p>
       ) : (
         <p className="muted">
           {running
             ? latest?.status === 'RUNNING'
-              ? '部署完成后可验收。'
+              ? '部署完成后可验收'
               : candidate?.pending?.status === 'PENDING'
-                ? '同步或部署任务已排队，执行后显示部署进度。'
+                ? '同步或部署任务已排队'
                 : candidate?.pending?.status === 'PAUSED'
-                  ? '同步或部署任务已暂停，可查看任务后继续。'
+                  ? '部署已暂停'
                   : candidate?.pending?.status === 'BLOCKED'
-                    ? '同步或部署任务需要处理，请查看任务中的具体原因。'
-                    : '正在准备同步或部署，部署记录生成后显示进度。'
+                    ? '部署受阻'
+                    : '准备部署'
             : !workspaceActive || latest?.artifactStatus === 'CLEANED'
-              ? '此 Ticket 的部署历史和固定 Git 成果可供查看。'
+              ? '工作区或产物已回收'
               : latest?.status === 'READY'
-                ? '当前验收站点已由其他部署替换，可重新部署此 Ticket 的版本。'
+                ? '站点已切换到其他版本'
                 : latest?.status === 'INTERRUPTED'
-                  ? '部署已中断，可查看执行记录后恢复部署。'
-                  : '本 Ticket 的验收环境尚未就绪。'}
+                  ? '部署已中断'
+                  : '验收环境未就绪'}
         </p>
       )}
       {configuration && !configuration.valid && workspaceActive && (
-        <p className="inline-error">
-          部署配置待维护。可在 Assistant 聊天中要求创建或修复 {project.deploymentConfigPath}。
-        </p>
+        <p className="inline-error">部署配置待修复 · {project.deploymentConfigPath}</p>
       )}
       {error && <p className="inline-error">{error}</p>}
       {ticketRecords.length > 0 && (
@@ -299,9 +291,7 @@ export function DeploymentPanel({
               </p>
               {d.status !== 'RUNNING' && <DeploymentTiming record={d} />}
               {d.error && <p className="inline-error">{d.error}</p>}
-              <p className="muted">
-                完整构建、部署与验证日志见“执行与测试”中的 Run {d.runId.slice(0, 8).toUpperCase()}。
-              </p>
+              <p className="muted">执行日志 · Run {d.runId.slice(0, 8).toUpperCase()}。</p>
             </div>
           ))}
         </details>

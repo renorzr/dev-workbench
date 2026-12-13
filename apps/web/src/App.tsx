@@ -1936,31 +1936,6 @@ function TicketDetail({
           )}
         </div>
       </div>
-      <DeploymentPanel
-        project={snapshot.project}
-        ticket={ticket}
-        deploymentReview={deploymentReview}
-        onReady={setDeploymentReady}
-        workspaceActive={!workspace?.resourceStatus || workspace.resourceStatus === 'ACTIVE'}
-      />
-      <TicketAcceptance
-        ticket={ticket}
-        project={snapshot.project}
-        ready={deploymentReady && !dependencyStale}
-        accept={(resultId, deploymentId) =>
-          execute(
-            () =>
-              api(`/api/tickets/${ticket.id}`, 'PATCH', { status: 'DONE', resultId, deploymentId }),
-            '验收确认已提交',
-          )
-        }
-      />
-      <TicketDependencies
-        ticket={ticket}
-        tickets={snapshot.tickets}
-        locked={Boolean(workspace)}
-        onStale={setDependencyStale}
-      />
       <div className="detail-tabs" aria-label="Ticket 内容">
         {(
           [
@@ -2269,6 +2244,35 @@ function TicketDetail({
           )}
         </div>
         <aside className="issue-sidebar" aria-label="Ticket 信息">
+          <DeploymentPanel
+            project={snapshot.project}
+            ticket={ticket}
+            deploymentReview={deploymentReview}
+            onReady={setDeploymentReady}
+            workspaceActive={!workspace?.resourceStatus || workspace.resourceStatus === 'ACTIVE'}
+          />
+          <TicketAcceptance
+            ticket={ticket}
+            project={snapshot.project}
+            ready={deploymentReady && !dependencyStale}
+            accept={(resultId, deploymentId) =>
+              execute(
+                () =>
+                  api(`/api/tickets/${ticket.id}`, 'PATCH', {
+                    status: 'DONE',
+                    resultId,
+                    deploymentId,
+                  }),
+                '验收确认已提交',
+              )
+            }
+          />
+          <TicketDependencies
+            ticket={ticket}
+            tickets={snapshot.tickets}
+            locked={Boolean(workspace)}
+            onStale={setDependencyStale}
+          />
           <section>
             <h3>开发授权</h3>
             <p className="issue-auth">

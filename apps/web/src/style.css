@@ -3460,6 +3460,8 @@ label.authorization-option {
 .issue-sidebar {
   position: sticky;
   top: 24px;
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
 }
 .issue-sidebar section {
   border-bottom: 1px solid #2a3540;
@@ -3535,7 +3537,7 @@ label.authorization-option {
   }
   .issue-sidebar {
     position: static;
-    grid-row: 1;
+    max-height: none;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 16px;
@@ -3931,28 +3933,10 @@ code.execution-command {
   overflow-wrap: anywhere;
 }
 
-.deployment-panel {
-  margin: 16px 0;
-  padding: 18px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--panel);
-}
-.deployment-panel .section-heading {
-  margin-bottom: 8px;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.deployment-panel h3 {
-  margin: 0;
-}
-.deployment-panel p {
-  overflow-wrap: anywhere;
-}
 .deployment-timing {
-  margin: 10px 0;
-  font-size: 13px;
-  line-height: 1.8;
+  margin: 5px 0;
+  font-size: 0.72rem;
+  line-height: 1.45;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
@@ -3966,29 +3950,12 @@ code.execution-command {
   border-top: 1px solid var(--line);
   padding: 12px 0;
 }
-.deployment-panel details > summary {
-  cursor: pointer;
-  color: var(--muted);
-  margin-top: 12px;
-}
-
 .batch-ticket-item {
   padding: 14px 0;
   border-bottom: 1px solid var(--line);
 }
 .batch-ticket-item:last-of-type {
   margin-bottom: 12px;
-}
-.ticket-dependencies {
-  margin: 16px 0;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  font-size: 0.8rem;
-  overflow-wrap: anywhere;
-}
-.ticket-dependencies h3 {
-  margin: 0;
 }
 .ticket-dependencies ul {
   margin: 8px 0;
@@ -4026,18 +3993,6 @@ code.execution-command {
   flex-shrink: 0;
 }
 
-.ticket-acceptance {
-  padding: 18px 20px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  margin: 16px 0;
-  min-width: 0;
-  font-size: 0.8rem;
-}
-.ticket-acceptance p {
-  margin: 10px 0;
-  overflow-wrap: anywhere;
-}
 .mainline-actions {
   display: flex;
   flex-wrap: wrap;
@@ -4073,10 +4028,6 @@ code.execution-command {
 .mainline-status {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-.ticket-acceptance .section-heading {
-  gap: 12px;
-  flex-wrap: wrap;
 }
 .acceptance-sha {
   overflow-wrap: anywhere;
@@ -4252,4 +4203,80 @@ code.execution-command {
 
 .markdown .inline-attachment audio {
   max-width: 100%;
+}
+
+.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) {
+  margin: 0 0 10px;
+  padding: 0 0 10px;
+  font-size: 0.74rem;
+  overflow-wrap: anywhere;
+}
+
+.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) .section-heading {
+  margin: 0 0 4px;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+}
+
+.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) h3 {
+  margin: 0;
+}
+
+.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) p {
+  display: block;
+  margin: 4px 0;
+  line-height: 1.45;
+}
+
+.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) .button {
+  width: auto;
+  max-width: 100%;
+  min-height: 27px;
+  margin: 0;
+  padding: 3px 7px;
+  font-size: 0.72rem;
+  line-height: 1.35;
+  white-space: normal;
+}
+
+.issue-sidebar
+  > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies)
+  details
+  > summary {
+  padding: 3px 0;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.issue-sidebar .deployment-switch-control,
+.issue-sidebar .mainline-actions {
+  margin: 5px 0;
+  gap: 4px;
+}
+
+.issue-sidebar .dependency-wait,
+.issue-sidebar .workspace-changes {
+  margin: 5px 0;
+  padding: 6px;
+}
+
+.issue-sidebar .dependency-editor {
+  gap: 6px;
+}
+
+.issue-sidebar .dependency-options {
+  max-height: 10rem;
+  overflow: auto;
+}
+
+.issue-sidebar .dependency-options label {
+  margin: 4px 0;
+}
+
+.issue-sidebar .regression-scope-control select {
+  max-width: 100%;
+}
+
+.issue-sidebar .mainline-actions:empty {
+  display: none;
 }

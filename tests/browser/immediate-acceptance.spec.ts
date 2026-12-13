@@ -67,9 +67,7 @@ test('completes in the click response while a different Ticket remains developin
   expect((await (await page.request.get(`/api/tickets/${busy.id}`)).json()).status).toBe(
     'IN_PROGRESS',
   );
-  await expect(
-    page.getByRole('status').filter({ hasText: '验收完成，成果已合入默认分支' }),
-  ).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: '验收确认已提交' })).toBeVisible();
   await page.screenshot({
     path: 'artifacts/browser/immediate-acceptance-completed.png',
     fullPage: true,
@@ -117,7 +115,8 @@ test('keeps the clicked deployment binding when another Ticket replaces the site
     (await (await page.request.get(`/api/projects/${f.project.id}`)).json()).currentDeploymentId,
   );
   await expect(page.locator('.issue-meta').getByText('已完成', { exact: true })).toBeVisible();
-  await expect(f.panel).toContainText('固定版本不随站点切换变化');
+  await f.panel.getByText('成果与验收记录', { exact: true }).click();
+  await expect(f.panel).toContainText(record.deploymentId.slice(0, 8).toUpperCase());
   expect(
     (await (await page.request.get(f.site!.url + '/.workbench-deployment.json')).json()).ticketId,
   ).toBe(other.id);
@@ -188,7 +187,8 @@ test('retries an existing confirmation against its original deployment while a d
   const other = await f.create('Other preview after failed confirmation');
   await page.reload();
   await expect(f.panel.getByRole('button', { name: '重试验收提交', exact: true })).toBeEnabled();
-  await expect(f.panel).toContainText('无需切回原站点');
+  await f.panel.getByText('成果与验收记录', { exact: true }).click();
+  await expect(f.panel).toContainText(selected.slice(0, 8).toUpperCase());
   const response = page.waitForResponse(
     (r) => r.url().endsWith(`/api/tickets/${f.ticket.id}`) && r.request().method() === 'PATCH',
   );

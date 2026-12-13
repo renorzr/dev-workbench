@@ -75,7 +75,7 @@ export function TicketDependencies({
   };
   const link = (item: Summary) => (
     <a href={`/projects/${ticket.projectId}/tickets/${item.id}`}>
-      T-{item.id.slice(0, 8).toUpperCase()} · {item.title} · {item.status}
+      {item.title} · T-{item.id.slice(0, 8).toUpperCase()}
     </a>
   );
   return (
@@ -101,14 +101,46 @@ export function TicketDependencies({
       )}
       {detail && (
         <>
-          {detail.dependencies.length ? (
-            <ul>
-              {detail.dependencies.map((t) => (
-                <li key={t.id}>{link(t)}</li>
-              ))}
-            </ul>
+          {detail.dependencies.length || detail.dependents.length ? (
+            <details>
+              <summary>
+                {detail.dependencies.length} 项前置 · {detail.dependents.length} 项后续
+              </summary>
+              {detail.dependencies.length > 0 && (
+                <>
+                  <h4>前置 Ticket</h4>
+                  <ul>
+                    {detail.dependencies.map((t) => (
+                      <li key={t.id}>{link(t)}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {detail.dependents.length > 0 && (
+                <>
+                  <h4>后续 Ticket</h4>
+                  <ul>
+                    {detail.dependents.map((t) => (
+                      <li key={t.id}>{link(t)}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {Object.keys(detail.usedInputs).length > 0 && (
+                <>
+                  <h4>采用的上游成果</h4>
+                  <ul>
+                    {Object.entries(detail.usedInputs).map(([key, value]) => (
+                      <li key={key}>
+                        T-{key.slice(0, 8).toUpperCase()} · {value.slice(0, 8)}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </details>
           ) : (
-            <p className="muted">没有前置依赖。</p>
+            <p className="muted">无依赖</p>
           )}
           {!detail.ready && (
             <div className="dependency-wait" role="status">
@@ -118,60 +150,38 @@ export function TicketDependencies({
                   <li key={reason}>{reason}</li>
                 ))}
               </ul>
-              <p>等待期间不占开发执行位，依赖满足且已授权后自动执行。</p>
             </div>
           )}
           {detail.stale && (
             <p className="error-text" role="status">
-              上游成果已更新或正在返工，当前成果基于旧版本。请提交修改意见更新此
-              Ticket，再验证和验收。
+              上游版本已变化，需要更新后再验收。
             </p>
-          )}
-          {!!detail.dependents.length && (
-            <>
-              <h4>阻塞的后续 Ticket</h4>
-              <ul>
-                {detail.dependents.map((t) => (
-                  <li key={t.id}>{link(t)}</li>
-                ))}
-              </ul>
-            </>
-          )}
-          {!!Object.keys(detail.usedInputs).length && (
-            <details>
-              <summary>采用的上游成果版本</summary>
-              <ul>
-                {Object.entries(detail.usedInputs).map(([key, value]) => (
-                  <li key={key}>
-                    T-{key.slice(0, 8).toUpperCase()} · 成果 {value.slice(0, 8)}
-                  </li>
-                ))}
-              </ul>
-            </details>
           )}
         </>
       )}
       {editing && (
         <div className="dependency-editor">
-          <p>选择同一项目的前置 Ticket，保存后重新分析方案。</p>
-          {tickets
-            .filter((t) => t.id !== ticket.id && t.purpose === 'DEVELOPMENT')
-            .map((t) => (
-              <label key={t.id}>
-                <input
-                  type="checkbox"
-                  checked={selection.includes(t.id)}
-                  onChange={(e) =>
-                    setSelection(
-                      e.target.checked
-                        ? [...selection, t.id]
-                        : selection.filter((id) => id !== t.id),
-                    )
-                  }
-                />
-                {t.title} · T-{t.id.slice(0, 8).toUpperCase()}
-              </label>
-            ))}
+          <p>选择前置 Ticket</p>
+          <div className="dependency-options">
+            {tickets
+              .filter((t) => t.id !== ticket.id && t.purpose === 'DEVELOPMENT')
+              .map((t) => (
+                <label key={t.id}>
+                  <input
+                    type="checkbox"
+                    checked={selection.includes(t.id)}
+                    onChange={(e) =>
+                      setSelection(
+                        e.target.checked
+                          ? [...selection, t.id]
+                          : selection.filter((id) => id !== t.id),
+                      )
+                    }
+                  />
+                  {t.title} · T-{t.id.slice(0, 8).toUpperCase()}
+                </label>
+              ))}
+          </div>
           <button className="button primary" disabled={saving} onClick={() => void save()}>
             保存依赖
           </button>
