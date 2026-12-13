@@ -1,4 +1,4 @@
-import { eq, and, desc, inArray } from 'drizzle-orm';
+import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 import {
   tickets,
   plans,
@@ -16,6 +16,7 @@ import {
 } from '@workbench/database';
 import {
   ticketInput,
+  appendAttachments,
   ticketDraftInput,
   actionInput,
   planContentSchema,
@@ -64,6 +65,33 @@ export class Tasks {
     if (c.projectId !== projectId)
       throw new DomainError('PROJECT_MISMATCH', '对话不属于当前项目', 400);
     return c.id;
+  }
+  private draftDescription(message: typeof messages.$inferSelect, description: string) {
+    const receipt = this.db
+      .select({ payload: events.payload })
+      .from(events)
+      .where(
+        and(
+          eq(events.projectId, message.projectId),
+          eq(events.type, 'conversation.message'),
+          sql`json_extract(${events.payload}, '$.messageId') = ${message.id}`,
+        ),
+      )
+      .get();
+    const sourceId = receipt?.payload.sourceMessageId;
+    if (typeof sourceId !== 'string') return description;
+    const source = this.db
+      .select({ content: messages.content })
+      .from(messages)
+      .where(
+        and(
+          eq(messages.id, sourceId),
+          eq(messages.conversationId, message.conversationId),
+          eq(messages.role, 'user'),
+        ),
+      )
+      .get();
+    return appendAttachments(description, source?.content ?? '');
   }
   createTicket(projectId: string, input: unknown) {
     const parsed = ticketInput.parse(input);
@@ -224,7 +252,7 @@ export class Tasks {
             d.key,
             tasks.createTicket(message.projectId, {
               title: d.title,
-              description: d.description,
+              description: tasks.draftDescription(message, d.description),
               conversationId,
               testScope,
               executionAuthorization,
@@ -327,7 +355,7 @@ export class Tasks {
           throw new DomainError('DRAFT_NOT_READY', '请等待 Assistant 完成草稿后再创建 Ticket');
         const task = new Tasks(tx).createTicket(message.projectId, {
           title: draft.title,
-          description: draft.description,
+          description: this.draftDescription(message, draft.description),
           conversationId,
           testScope,
           executionAuthorization,

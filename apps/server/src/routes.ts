@@ -1,3 +1,4 @@
+import { attachmentBodyLimit, attachmentStream, attachmentUpload } from './modules/attachments.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { eq, and, desc, inArray, sql } from 'drizzle-orm';
@@ -27,6 +28,55 @@ const param = (request: FastifyRequest, key: string) =>
     .parse((request.params as Record<string, unknown>)[key]);
 export function registerRoutes(app: FastifyInstance, w: Workbench) {
   const db = w.db;
+  app.post(
+    '/api/projects/:projectId/attachments',
+    { bodyLimit: attachmentBodyLimit },
+    async (request, reply) => {
+      const project = w.projects.get(param(request, 'projectId'));
+      const { name, data } = attachmentUpload.parse(request.body);
+      return reply
+        .code(201)
+        .send(await w.attachments.save(project.id, name, Buffer.from(data, 'base64')));
+    },
+  );
+  app.get(
+    '/api/projects/:projectId/attachments/:attachmentId/:filename',
+    async (request, reply) => {
+      const project = w.projects.get(param(request, 'projectId'));
+      const file = await w.attachments.get(project.id, param(request, 'attachmentId'));
+      const download = (request.query as { download?: string }).download === '1';
+      const inline = !download && file.type !== 'application/octet-stream';
+      reply.header(
+        'Content-Disposition',
+        `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(file.name).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16))}`,
+      );
+      reply.header('X-Content-Type-Options', 'nosniff');
+      reply.header('Content-Security-Policy', "sandbox; default-src 'none'");
+      reply.header('Cache-Control', 'private, no-cache');
+      reply.header('Accept-Ranges', 'bytes');
+      reply.type(inline ? file.type : 'application/octet-stream');
+      const range = request.headers.range;
+      if (range) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+        const start = match?.[1]
+          ? Number(match[1])
+          : Math.max(0, file.size - Number(match?.[2] ?? 0));
+        const end = Math.min(
+          file.size - 1,
+          match?.[1] && match[2] ? Number(match[2]) : file.size - 1,
+        );
+        if (!match || start > end || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+          return reply.code(416).header('Content-Range', `bytes */${file.size}`).send();
+        }
+        return reply
+          .code(206)
+          .header('Content-Range', `bytes ${start}-${end}/${file.size}`)
+          .header('Content-Length', end - start + 1)
+          .send(await attachmentStream(file.path, start, end));
+      }
+      return reply.header('Content-Length', file.size).send(await attachmentStream(file.path));
+    },
+  );
   app.get('/api/projects', async () =>
     w.projects.list().map((project) => {
       const config = w.runtimes.config(project.id),
@@ -474,15 +524,13 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
   app.get('/api/tickets/:id/diff', async (request) => w.scheduler.diff(param(request, 'id')));
   app.get('/api/tickets/:id/deployments', async (request) => {
     const ticket = w.tasks.ticket(param(request, 'id'));
-    return w.deployments
-      .list(ticket.id)
-      .map(({ config, snapshot, ...d }) => ({
-        ...d,
-        verifyEnabled: config?.verify !== false,
-        rollbackDisabled: config?.rollback === false,
-        progress: w.deployments.fileProgress(d.id),
-        jobStatus: w.tasks.job(d.jobId).status,
-      }));
+    return w.deployments.list(ticket.id).map(({ config, snapshot, ...d }) => ({
+      ...d,
+      verifyEnabled: config?.verify !== false,
+      rollbackDisabled: config?.rollback === false,
+      progress: w.deployments.fileProgress(d.id),
+      jobStatus: w.tasks.job(d.jobId).status,
+    }));
   });
   app.post('/api/tickets/:id/deploy', async (request) => {
     const ticket = w.tasks.ticket(param(request, 'id'));

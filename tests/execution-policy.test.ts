@@ -21,6 +21,13 @@ const completed = {
   tests: [{ command: 'browser check', result: 'PASSED', details: '静态构建实际运行通过' }],
   remaining: [],
   diagnostics: ['记录各阶段耗时，确认缓存等待异常；修复后使用静态构建验证。'],
+  coverage: {
+    scope: 'TARGETED',
+    reason: '覆盖受影响的加载流程',
+    covered: ['浏览器加载复测'],
+    omitted: [],
+    references: [],
+  },
 };
 async function scripted(
   f: Fixture,

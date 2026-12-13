@@ -59,6 +59,7 @@ export interface ToolSpec {
 export interface RunOptions {
   cwd: string;
   prompt: string;
+  localImages?: string[];
   role: 'ASSISTANT' | 'MONITOR' | 'DEVELOPER';
   threadId?: string;
   model?: string | null;
@@ -436,7 +437,10 @@ export class CodexRuntime implements Runtime {
     try {
       const result = await this.request('turn/start', {
         threadId: tid,
-        input: [{ type: 'text', text: options.prompt }],
+        input: [
+          { type: 'text', text: options.prompt },
+          ...(options.localImages ?? []).map((path) => ({ type: 'localImage', path })),
+        ],
         ...(options.effort ? { effort: options.effort } : {}),
         ...(options.outputSchema ? { outputSchema: options.outputSchema } : {}),
       });

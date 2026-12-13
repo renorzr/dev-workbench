@@ -29,6 +29,7 @@ it('exposes the primary root on initial and resumed Ticket turns, so an ignored 
       options.cwd,
       join(f.repositoryPath, '.git'),
       await git(options.cwd, ['rev-parse', '--absolute-git-dir']),
+      expect.stringMatching(/^\S+\/data\/attachment-exports\/run-[^/]+$/),
     ]);
     const target = join(options.cwd, relative);
     await expect(access(target)).rejects.toThrow();
@@ -109,6 +110,7 @@ it('restricts initial and resumed Ticket turns to their workspace even with full
       options.cwd,
       join(projectRoot, '.git'),
       await git(options.cwd, ['rev-parse', '--absolute-git-dir']),
+      expect.stringMatching(/^\S+\/data\/attachment-exports\/run-[^/]+$/),
     ]);
     expect(options.writableRoots).not.toContain(projectRoot);
     expect(options.networkAccess).toBe(true);

@@ -523,3 +523,5 @@ export interface DeploymentReview {
     pending: { actionId: string; status: string; testScope?: TestScope | null } | null;
   }[];
 }
+
+export * from './attachments.js';

@@ -4223,3 +4223,33 @@ code.execution-command {
   margin: 6px 0;
   font-size: 0.78rem;
 }
+
+.attachment-picker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.attachment-picker input[hidden] {
+  display: none;
+}
+
+.markdown .inline-attachment {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.markdown .inline-attachment img,
+.markdown .inline-attachment video {
+  max-width: 100%;
+  max-height: 480px;
+  object-fit: contain;
+}
+
+.markdown .inline-attachment audio {
+  max-width: 100%;
+}

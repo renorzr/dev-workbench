@@ -1,3 +1,4 @@
+import { Attachments } from './modules/attachments.js';
 import { eq, and, desc, isNull, inArray, getTableColumns, sql } from 'drizzle-orm';
 import * as tables from '@workbench/database';
 import type { Db } from '@workbench/database';
@@ -22,6 +23,7 @@ export class Workbench {
   readonly agents: Agents;
   readonly scheduler: Scheduler;
   readonly deployments: Deployments;
+  readonly attachments: Attachments;
   readonly acceptances: Acceptances;
   readonly cleanup: ResourceCleanup;
   readonly mainline: Mainline;
@@ -37,7 +39,8 @@ export class Workbench {
     this.projects = new Projects(db);
     this.tasks = new Tasks(db);
     this.runtimes = new Runtimes(db, root, factory);
-    this.agents = new Agents(db, this.projects, this.tasks, this.runtimes);
+    this.attachments = new Attachments(root);
+    this.agents = new Agents(db, this.projects, this.tasks, this.runtimes, this.attachments);
     this.deployments = new Deployments(db, root);
     this.mainline = new Mainline(db);
     this.acceptances = new Acceptances(db, this.deployments, this.mainline);

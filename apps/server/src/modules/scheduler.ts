@@ -20,7 +20,7 @@ import { type Job, type Run, type Workspace } from '@workbench/shared';
 import { id, stamp, emit, DomainError, requireValue } from '@workbench/core';
 import { resolve } from 'node:path';
 import { realpath } from 'node:fs/promises';
-import { executionReportSchema } from '@workbench/shared';
+import { appendAttachments, executionReportSchema } from '@workbench/shared';
 import { Projects } from './projects.js';
 import { Tasks } from './tasks.js';
 import { Agents, questionTool } from './agents.js';
@@ -653,6 +653,7 @@ export class Scheduler {
         let report = executionReportSchema.parse(
           JSON.parse(result.text.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')),
         );
+        report.summary = appendAttachments(report.summary, result.attachments.join('\n'));
         report = ticketPolicy
           ? validateTicketReport(report, ticketPolicy.scope)
           : validateActionReport(

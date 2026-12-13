@@ -169,6 +169,9 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const)
     stopping = true;
     const ids = workbench.projects.list().map((p) => p.id);
     await app.close();
-    for (const id of ids) await rm(resolve('workspaces', id), { recursive: true, force: true });
+    for (const id of ids) {
+      await rm(resolve('workspaces', id), { recursive: true, force: true });
+      await rm(resolve('data/attachments', id), { recursive: true, force: true });
+    }
     process.exit(0);
   });

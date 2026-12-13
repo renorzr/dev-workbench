@@ -42,6 +42,7 @@ import {
   BookOpen,
 } from 'lucide-react';
 import { RenderMarkdown } from './MarkdownContent';
+import { AttachmentPicker } from './AttachmentPicker';
 import { TicketBatchCard } from './TicketBatchCard';
 import { TicketDependencies } from './TicketDependencies';
 import { TicketAcceptance } from './TicketAcceptance';
@@ -681,6 +682,7 @@ export default function App() {
       )}
       {modal === 'ticket' && projectId && (
         <TicketForm
+          projectId={projectId}
           close={() => setModal(null)}
           submit={(body) =>
             execute(async () => {
@@ -879,6 +881,7 @@ function Chat({
     outboxRef.current = next;
     setOutbox(next);
   };
+  const [uploading, setUploading] = useState(false);
   const sending = outbox.some(
     (message) => message.conversationId === conversationId && message.status === 'SENDING',
   );
@@ -1024,6 +1027,7 @@ function Chat({
     e?.preventDefault();
     if (
       !input.trim() ||
+      uploading ||
       working ||
       !conversationId ||
       outboxRef.current.some((m) => m.conversationId === conversationId && m.status === 'SENDING')
@@ -1265,6 +1269,15 @@ function Chat({
             }}
           />
           <div className="composer-toolbar">
+            <AttachmentPicker
+              key={conversationId}
+              projectId={snapshot.project.id}
+              disabled={sending || working || !conversationId}
+              onUploading={setUploading}
+              onInsert={(link) =>
+                setInput((text) => [text.trimEnd(), link].filter(Boolean).join('\n\n'))
+              }
+            />
             <span>
               <FolderGit2 size={13} />
               {snapshot.project.name}
@@ -1284,7 +1297,7 @@ function Chat({
             ) : (
               <button
                 aria-label="发送消息"
-                disabled={!input.trim() || sending || working}
+                disabled={!input.trim() || uploading || sending || working}
                 className="send-button"
               >
                 {sending || working ? (
@@ -1676,6 +1689,8 @@ function TicketDetail({
   const [discussionError, setDiscussionError] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [tab, setTab] = useState('discussion');
+  const [replyUploading, setReplyUploading] = useState(false);
+  const [answerUploading, setAnswerUploading] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [revisionScope, setRevisionScope] = useState<TestScope>('TARGETED');
   const [approvalScope, setApprovalScope] = useState<TestScope>(ticket.testScope ?? 'TARGETED');
@@ -1808,7 +1823,7 @@ function TicketDetail({
     ticket.status,
   );
   const post = async (revise: boolean) => {
-    if (!feedback.trim() || sending) return;
+    if (!feedback.trim() || sending || replyUploading) return;
     setSending(true);
     try {
       await execute(
@@ -2002,6 +2017,7 @@ function TicketDetail({
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
+                      if (answerUploading) return;
                       void execute(async () => {
                         await api(`/api/tickets/${ticket.id}/respond`, 'POST', {
                           questionId: question.id,
@@ -2018,7 +2034,19 @@ function TicketDetail({
                       required
                       placeholder="填写答复；审批问题可填写“同意”或“拒绝”"
                     />
-                    <button className="button primary">提交答复</button>
+                    {question.method === 'item/tool/call' && (
+                      <AttachmentPicker
+                        key={question.id}
+                        projectId={ticket.projectId}
+                        onUploading={setAnswerUploading}
+                        onInsert={(link) =>
+                          setAnswer((text) => [text.trimEnd(), link].filter(Boolean).join('\n\n'))
+                        }
+                      />
+                    )}
+                    <button className="button primary" disabled={answerUploading}>
+                      提交答复
+                    </button>
                   </form>
                 </div>
               )}
@@ -2078,14 +2106,26 @@ function TicketDetail({
                     />
                   </fieldset>
                 )}
+                <AttachmentPicker
+                  key={ticket.id}
+                  projectId={ticket.projectId}
+                  disabled={sending}
+                  onUploading={setReplyUploading}
+                  onInsert={(link) =>
+                    setFeedback((text) => [text.trimEnd(), link].filter(Boolean).join('\n\n'))
+                  }
+                />
                 <div className="issue-composer-actions">
-                  <button className="button" disabled={sending || !feedback.trim()}>
+                  <button
+                    className="button"
+                    disabled={sending || replyUploading || !feedback.trim()}
+                  >
                     发表评论
                   </button>
                   <button
                     type="button"
                     className="button primary"
-                    disabled={sending || !feedback.trim() || !canRevise}
+                    disabled={sending || replyUploading || !feedback.trim() || !canRevise}
                     onClick={() => void post(true)}
                   >
                     {sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
@@ -3430,12 +3470,15 @@ function ProjectForm({
   );
 }
 function TicketForm({
+  projectId,
   close,
   submit,
 }: {
+  projectId: string;
   close: () => void;
   submit: (body: unknown) => Promise<void>;
 }) {
+  const [uploading, setUploading] = useState(false);
   const [title, setTitle] = useState(''),
     [description, setDescription] = useState(''),
     [authorized, setAuthorized] = useState(false),
@@ -3446,6 +3489,7 @@ function TicketForm({
       <form
         onSubmit={async (e) => {
           e.preventDefault();
+          if (uploading) return;
           setBusy(true);
           await submit({
             title,
@@ -3476,6 +3520,14 @@ function TicketForm({
             placeholder="说明预期行为、背景和完成标准…"
           />
         </label>
+        <AttachmentPicker
+          projectId={projectId}
+          disabled={busy}
+          onUploading={setUploading}
+          onInsert={(link) =>
+            setDescription((text) => [text.trimEnd(), link].filter(Boolean).join('\n\n'))
+          }
+        />
         <RegressionScope ticket value={testScope} onChange={setTestScope} disabled={busy} />
         <label className="authorization-option">
           <input
@@ -3492,7 +3544,7 @@ function TicketForm({
           <button type="button" className="button" onClick={close}>
             取消
           </button>
-          <button className="button primary" disabled={busy}>
+          <button className="button primary" disabled={busy || uploading}>
             {busy && <Loader2 size={15} className="spin" />}创建 Ticket
           </button>
         </div>
