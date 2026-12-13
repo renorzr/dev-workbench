@@ -40,7 +40,13 @@ import {
 } from './execution-policy.js';
 import { Runtimes } from './runtimes.js';
 import { RuntimeUnavailableError } from '@workbench/runtime-adapter';
-import { addWorktree, gitSnapshot, workspaceDiff, snapshotHash } from '../infrastructure/git.js';
+import {
+  addWorktree,
+  gitSnapshot,
+  sameSnapshot,
+  workspaceDiff,
+  snapshotHash,
+} from '../infrastructure/git.js';
 import { Deployments, DeploymentFailure, DeploymentInterrupted } from './deployments.js';
 import { Dependencies } from './dependencies.js';
 import { git } from '../infrastructure/git.js';
@@ -328,8 +334,7 @@ export class Scheduler {
       const resultId = this.tasks.ticket(job.targetId).currentResultId;
       if (
         !resultId ||
-        JSON.stringify(dependencies.result(resultId).snapshot) !==
-          JSON.stringify(await gitSnapshot(workspace.path))
+        !sameSnapshot(dependencies.result(resultId).snapshot, await gitSnapshot(workspace.path))
       )
         throw new DomainError(
           'WORKSPACE_CHANGED',
@@ -1066,7 +1071,7 @@ export class Scheduler {
     );
     if (result) {
       // A build must not silently change the source that the result snapshot represents.
-      if (JSON.stringify(result.snapshot) !== JSON.stringify(await gitSnapshot(workspace.path)))
+      if (!sameSnapshot(result.snapshot, await gitSnapshot(workspace.path)))
         throw new DeploymentFailure('构建期间源码变化，请重新测试并部署', deployed.id);
       this.db.transaction((tx) => {
         tx.update(deployments)
@@ -1880,12 +1885,7 @@ export class Scheduler {
         'RECOVERY_REVIEW_REQUIRED',
         '没有可靠的停止快照，请查看 Diff 后确认恢复',
       );
-    if (
-      recorded &&
-      current &&
-      JSON.stringify(recorded) !== JSON.stringify(current) &&
-      !confirmChanged
-    )
+    if (recorded && current && !sameSnapshot(recorded, current) && !confirmChanged)
       throw new DomainError(
         'WORKSPACE_CHANGED',
         '工作区在暂停后发生变化，请查看 Diff 并确认后恢复',
@@ -2000,7 +2000,7 @@ export class Scheduler {
         if (previous && job.workspaceId === maintenance.workspaceId) {
           const expected = previous.resumeContext?.snapshot,
             started = maintenanceRun?.resumeContext?.startSnapshot;
-          if (!expected || JSON.stringify(expected) !== JSON.stringify(started))
+          if (!expected || !sameSnapshot(expected, started))
             throw new Error('维护前的工作区与暂停快照不一致，请核对 Diff 后恢复');
           const workspace = requireValue(
             this.db.select().from(workspaces).where(eq(workspaces.id, job.workspaceId!)).get(),

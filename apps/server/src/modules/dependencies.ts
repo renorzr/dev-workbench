@@ -12,7 +12,7 @@ import { id, stamp, DomainError, requireValue, emit } from '@workbench/core';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { git, gitSnapshot } from '../infrastructure/git.js';
+import { git, gitSnapshot, sameSnapshot } from '../infrastructure/git.js';
 
 const identity = {
   GIT_AUTHOR_NAME: 'Workbench',
@@ -156,7 +156,7 @@ export class Dependencies {
       .where(eq(ticketResults.runId, runId))
       .get();
     if (existing) {
-      if (JSON.stringify(existing.snapshot) !== JSON.stringify(snapshot))
+      if (!sameSnapshot(existing.snapshot, snapshot))
         throw new DomainError('WORKSPACE_CHANGED', '验证后源码发生变化，需要重新测试并保存成果');
       return existing;
     }
@@ -168,7 +168,7 @@ export class Dependencies {
     if (current) {
       const previous = this.result(current);
       if (
-        JSON.stringify(previous.snapshot) === JSON.stringify(snapshot) &&
+        sameSnapshot(previous.snapshot, snapshot) &&
         JSON.stringify(previous.inputs) === JSON.stringify(inputs)
       )
         return previous;
@@ -208,7 +208,7 @@ export class Dependencies {
         undefined,
         env,
       );
-      if (JSON.stringify(snapshot) !== JSON.stringify(await gitSnapshot(workspace.path)))
+      if (!sameSnapshot(snapshot, await gitSnapshot(workspace.path)))
         throw new DomainError('WORKSPACE_CHANGED', '保存成果期间工作区发生变化，请重新验证');
       const result = {
         id: id(),
@@ -290,11 +290,7 @@ export class Dependencies {
       const workspace = requireValue(
         this.db.select().from(workspaces).where(eq(workspaces.id, run.workspaceId)).get(),
       );
-      if (
-        JSON.stringify(run.resumeContext.snapshot) !==
-        JSON.stringify(await gitSnapshot(workspace.path))
-      )
-        continue;
+      if (!sameSnapshot(run.resumeContext.snapshot, await gitSnapshot(workspace.path))) continue;
       const result = await this.capture(ticketId, run.id, run.workspaceId);
       this.db
         .update(tickets)
@@ -307,7 +303,7 @@ export class Dependencies {
         .from(deployments)
         .where(and(eq(deployments.ticketId, ticketId), eq(deployments.status, 'READY')))
         .all()) {
-        if (JSON.stringify(d.snapshot) === JSON.stringify(result.snapshot))
+        if (sameSnapshot(d.snapshot, result.snapshot))
           this.db
             .update(deployments)
             .set({ resultId: result.id })

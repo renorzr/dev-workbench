@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile, mkdir, appendFile, cp } from 'node:fs/promises';
 import { dirname, resolve, relative, isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { gitFile, gitSnapshot } from '../infrastructure/git.js';
+import { gitFile, gitSnapshot, sameSnapshot } from '../infrastructure/git.js';
 import { Dependencies } from './dependencies.js';
 import { Mainline } from './mainline.js';
 import { progressReader, type FileProgress } from './deployment-progress.js';
@@ -216,7 +216,7 @@ export class Deployments {
         result.projectId !== input.projectId ||
         result.ticketId !== input.ticketId ||
         result.workspaceId !== input.workspaceId ||
-        JSON.stringify(result.snapshot) !== JSON.stringify(snapshot)
+        !sameSnapshot(result.snapshot, snapshot)
       )
         throw new Error('部署源码与已保存的 Ticket 成果不一致，请重新测试并保存成果');
       await new Mainline(this.db).assertContainsMain(input.projectId, result.commit);
@@ -689,7 +689,7 @@ export class Deployments {
         }
         if (
           workspace.resourceStatus !== 'ACTIVE' ||
-          hash(await gitSnapshot(workspace.path)) !== d.sourceHash
+          !sameSnapshot(d.snapshot, await gitSnapshot(workspace.path))
         )
           throw new Error('部署中断后源码状态发生变化，请核对 Diff 后重新部署');
       }

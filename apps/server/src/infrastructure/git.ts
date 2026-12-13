@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { realpath, stat, mkdir, lstat, readlink, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -82,6 +82,53 @@ export async function addWorktree(
   await git(repositoryPath, ['worktree', 'add', '-b', branch, path, base]);
   return base;
 }
+async function trackedDiffHash(path: string) {
+  const child = spawn(
+    'git',
+    [
+      '--no-optional-locks',
+      '-c',
+      'core.quotePath=false',
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--binary',
+      'HEAD',
+    ],
+    {
+      cwd: path,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      signal: AbortSignal.timeout(120_000),
+    },
+  );
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr = (stderr + chunk).slice(-4000);
+  });
+  const finished = new Promise<void>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`Git 快照失败 (${signal ?? code})：${stderr.trim()}`));
+    });
+  });
+  const digest = async () => {
+    const hash = createHash('sha256');
+    let lastNonWhitespace = hash.copy();
+    // Match the UTF-8 decoding and trimEnd() of historical stored patches.
+    for await (const chunk of child.stdout.setEncoding('utf8') as AsyncIterable<string>) {
+      const trimmed = chunk.trimEnd();
+      hash.update(trimmed);
+      if (trimmed) lastNonWhitespace = hash.copy();
+      hash.update(chunk.slice(trimmed.length));
+    }
+    return lastNonWhitespace.digest('hex');
+  };
+  const [hash] = await Promise.all([digest(), finished]);
+  return hash;
+}
+
 export async function gitSnapshot(path: string) {
   const untracked = await git(path, ['ls-files', '--others', '--exclude-standard', '-z']);
   const hashes: Record<string, string> = {};
@@ -96,13 +143,34 @@ export async function gitSnapshot(path: string) {
   return {
     head: await git(path, ['rev-parse', 'HEAD']),
     status: await git(path, ['status', '--porcelain=v1', '--untracked-files=all']),
-    diff: await git(path, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD']),
+    trackedDiffHash: await trackedDiffHash(path),
     untracked,
     untrackedHashes: hashes,
   };
 }
-export const snapshotHash = (snapshot: unknown) =>
-  createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+export function snapshotHash(snapshot: unknown) {
+  if (
+    snapshot &&
+    typeof snapshot === 'object' &&
+    'diff' in snapshot &&
+    typeof snapshot.diff === 'string'
+  ) {
+    const { diff, ...legacy } = snapshot;
+    snapshot = { ...legacy, trackedDiffHash: createHash('sha256').update(diff).digest('hex') };
+  }
+  if (snapshot && typeof snapshot === 'object' && 'trackedDiffHash' in snapshot) {
+    const { head, status, trackedDiffHash, untracked, untrackedHashes } = snapshot as Awaited<
+      ReturnType<typeof gitSnapshot>
+    >;
+    snapshot = { head, status, trackedDiffHash, untracked, untrackedHashes };
+  }
+  return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+}
+
+export function sameSnapshot(left: unknown, right: unknown) {
+  if (left == null || right == null) return left === right;
+  return snapshotHash(left) === snapshotHash(right);
+}
 
 // An unverified preparation input, never a ticket_results entry. The original
 // worktree/index stays untouched and later changes cannot enter this snapshot.

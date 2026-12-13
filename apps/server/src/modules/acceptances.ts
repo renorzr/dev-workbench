@@ -19,7 +19,7 @@ import {
   requireValue,
   stamp,
 } from '@workbench/core';
-import { git, gitSnapshot, snapshotHash } from '../infrastructure/git.js';
+import { git, gitSnapshot, sameSnapshot, snapshotHash } from '../infrastructure/git.js';
 import { Dependencies } from './dependencies.js';
 import type { Deployments } from './deployments.js';
 import { Mainline } from './mainline.js';
@@ -500,7 +500,7 @@ export class Acceptances {
       try {
         const snapshot = await gitSnapshot(source.path);
         workspace.hash = snapshotHash(snapshot);
-        workspace.changed = !result || JSON.stringify(snapshot) !== JSON.stringify(result.snapshot);
+        workspace.changed = !result || !sameSnapshot(snapshot, result.snapshot);
         workspace.files =
           snapshot.status ||
           (workspace.changed ? '工作区 HEAD 或固定成果版本已变化，请查看 Git Diff。' : '');

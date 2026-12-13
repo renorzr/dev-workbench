@@ -50,7 +50,7 @@ it('registers only the verified commit, preserves later staged/untracked edits, 
     expect(await gitSnapshot(f.repositoryPath)).toMatchObject({
       head: saved.commit,
       status: '',
-      diff: '',
+      trackedDiffHash: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
     expect(await git(f.repositoryPath, ['show', 'HEAD:result.txt'])).toBe('implemented');
     expect(mainBefore.head).not.toBe(saved.commit);

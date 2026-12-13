@@ -19,7 +19,7 @@ import {
 import { DomainError, emit, requireValue } from '@workbench/core';
 import { lstat, readdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { git, gitSnapshot } from '../infrastructure/git.js';
+import { git, gitSnapshot, sameSnapshot } from '../infrastructure/git.js';
 import {
   cleanPublishedResources,
   publishedResources,
@@ -500,7 +500,7 @@ export class ResourceCleanup {
       await assertOwnedDirectory(workspace.path, resolve(this.root, 'workspaces', project.id));
       const before = await gitSnapshot(workspace.path);
       const checked = await this.assertWorkspace(project, workspace);
-      if (JSON.stringify(before) !== JSON.stringify(await gitSnapshot(workspace.path)))
+      if (!sameSnapshot(before, await gitSnapshot(workspace.path)))
         throw new Error('检查期间工作区变化，已保留');
       await this.merged(this.project(project.id), workspace.ticketId!);
       this.assertNoJobReference(workspace.id);

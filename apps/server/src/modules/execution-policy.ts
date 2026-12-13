@@ -36,14 +36,14 @@ export function executionResumeInstructions(
     'answerResumeQuestionId',
   ])
     if (original[key] !== undefined) context[key] = original[key];
-  // Full snapshots stay in SQLite for exact recovery checks, never in a prompt.
+  // Historical records may contain a full patch. Keep it out of the prompt.
   for (const key of ['startSnapshot', 'snapshot', 'confirmedSnapshot', 'preMaintenanceSnapshot']) {
     const snapshot = original[key] as { head?: string; status?: string; diff?: string } | undefined;
     if (snapshot)
       context[key] = {
         head: snapshot.head,
         status: promptExcerpt(snapshot.status ?? '', 2000),
-        diffChars: snapshot.diff?.length ?? 0,
+        ...(snapshot.diff === undefined ? {} : { diffChars: snapshot.diff.length }),
       };
   }
   const report: Record<string, unknown> = {};
