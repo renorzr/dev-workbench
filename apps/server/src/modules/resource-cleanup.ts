@@ -557,6 +557,26 @@ export class ResourceCleanup {
         .run();
     }
   }
+  // Manual Git writes share the scheduler barrier with cleanup and acceptance.
+  async withRepositoryLock<T>(projectId: string, operation: (project: Project) => Promise<T>) {
+    const project = this.reserve(projectId);
+    if (!project) throw new DomainError('PROJECT_BUSY', '项目正在执行任务或已停用，请稍后重试');
+    this.active.add(projectId);
+    try {
+      return await operation(project);
+    } finally {
+      this.release(projectId);
+    }
+  }
+
+  private release(projectId: string) {
+    this.active.delete(projectId);
+    this.db
+      .delete(resourceCleanupClaims)
+      .where(eq(resourceCleanupClaims.projectId, projectId))
+      .run();
+  }
+
   async process(projectId: string) {
     if (!this.active.has(projectId) && this.busy(projectId)) await this.recover();
     const p = this.project(projectId);
@@ -607,11 +627,7 @@ export class ResourceCleanup {
       }
       emit(this.db, projectId, 'resource.cleanup_checked', { projectId });
     } finally {
-      this.active.delete(projectId);
-      this.db
-        .delete(resourceCleanupClaims)
-        .where(eq(resourceCleanupClaims.projectId, projectId))
-        .run();
+      this.release(projectId);
     }
   }
   async recover() {

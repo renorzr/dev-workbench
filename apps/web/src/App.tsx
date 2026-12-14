@@ -1,6 +1,15 @@
 import { TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
 import { RegressionScope } from './RegressionScope';
-import { useState, useEffect, useRef, useCallback, type ReactNode, type FormEvent } from 'react';
+import {
+  lazy,
+  Suspense,
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  type ReactNode,
+  type FormEvent,
+} from 'react';
 import {
   Activity,
   ArrowUp,
@@ -81,11 +90,14 @@ import {
   DeploymentStateBadge,
 } from './DeploymentReview';
 import type { DeploymentReview } from '@workbench/shared';
-type View = 'assistant' | 'tickets' | 'actions' | 'queue' | 'agents' | 'knowledge' | 'settings';
+const Repository = lazy(() => import('./Repository'));
+type View =
+  'code' | 'assistant' | 'tickets' | 'actions' | 'queue' | 'agents' | 'knowledge' | 'settings';
 const nav: { id: View; label: string; icon: typeof MessageSquare }[] = [
   { id: 'assistant', label: 'Assistant', icon: MessageSquare },
   { id: 'tickets', label: 'Tickets', icon: TicketIcon },
   { id: 'actions', label: 'Actions', icon: Zap },
+  { id: 'code', label: '代码', icon: FolderGit2 },
   { id: 'queue', label: '执行队列', icon: ListOrdered },
   { id: 'agents', label: 'Agents & Runtime', icon: Workflow },
   { id: 'knowledge', label: '项目知识', icon: BookOpen },
@@ -594,11 +606,13 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <ProjectDeploymentBar
-              project={snapshot.project}
-              review={deployment.review}
-              error={deployment.error}
-            />
+            {view !== 'code' && (
+              <ProjectDeploymentBar
+                project={snapshot.project}
+                review={deployment.review}
+                error={deployment.error}
+              />
+            )}
             <div className={`workspace-content ${view === 'assistant' ? 'chat-layout' : ''}`}>
               {view === 'assistant' ? (
                 <>
@@ -633,6 +647,10 @@ export default function App() {
                   navigate={(id) => navigate(`/projects/${projectId}/actions${id ? '/' + id : ''}`)}
                   create={() => setModal('action')}
                 />
+              ) : view === 'code' ? (
+                <Suspense fallback={<Loader2 className="spin" />}>
+                  <Repository key={projectId} snapshot={snapshot} />
+                </Suspense>
               ) : view === 'queue' ? (
                 <QueuePanel snapshot={snapshot} execute={execute} />
               ) : view === 'agents' ? (

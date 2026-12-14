@@ -1,3 +1,4 @@
+import { registerRepository } from './modules/repository.js';
 import { attachmentBodyLimit, attachmentStream, attachmentUpload } from './modules/attachments.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -28,6 +29,7 @@ const param = (request: FastifyRequest, key: string) =>
     .parse((request.params as Record<string, unknown>)[key]);
 export function registerRoutes(app: FastifyInstance, w: Workbench) {
   const db = w.db;
+  registerRepository(app, w);
   app.post(
     '/api/projects/:projectId/attachments',
     { bodyLimit: attachmentBodyLimit },

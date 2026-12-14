@@ -1,0 +1,344 @@
+.repository {
+  border: 1px solid #303b48;
+  border-radius: 9px;
+  background: #121820;
+  color: #c9d6df;
+  font-size: 0.8rem;
+  overflow: hidden;
+  min-width: 0;
+}
+.repo-toolbar,
+.repo-bar,
+.repo-tabs,
+.repo-actions,
+.repo-group,
+.repo-change,
+.repo-change > button:first-child,
+.repo-tabs button,
+.repo-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.repo-toolbar,
+.repo-bar,
+.repo-tabs,
+.repo-group {
+  padding: 9px 13px;
+  border-bottom: 1px solid #2a3441;
+  background: #19212b;
+}
+.repo-toolbar,
+.repo-bar,
+.repo-group {
+  justify-content: space-between;
+}
+.repo-toolbar {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.repo-toolbar
+  select:not(.project-switch select):not(.conversation-controls select):not(
+    .priority-select select
+  ),
+.repo-detail
+  select:not(.project-switch select):not(.conversation-controls select):not(
+    .priority-select select
+  ) {
+  width: auto;
+  max-width: 100%;
+  padding: 7px 10px;
+  font-size: 0.78rem;
+}
+.repo-toolbar select:first-child {
+  flex: 0 1 300px;
+}
+.repo-tracking,
+.repo-toolbar small,
+.repo-log span,
+.repo-log time,
+.repo-group {
+  color: #95aaba;
+  font-size: 0.73rem;
+  overflow-wrap: anywhere;
+}
+.repo-toolbar .repo-actions {
+  margin-left: auto;
+}
+.repository .button,
+.repo-confirm .button {
+  font-size: 0.75rem;
+  min-height: 30px;
+  padding: 6px 10px;
+}
+.repository .icon-button {
+  width: auto;
+  min-width: 26px;
+  height: 26px;
+  padding: 4px;
+  flex: none;
+  color: #91a3b4;
+  font-size: 0.7rem;
+}
+.repository .icon-button:hover,
+.repository .icon-button[aria-pressed='true'] {
+  color: #a1e5ca;
+  background: #253b3d;
+}
+.repo-tabs {
+  padding: 0 12px;
+  background: #141b24;
+  flex-wrap: wrap;
+}
+.repo-tabs button {
+  padding: 11px 8px;
+  border-bottom: 2px solid transparent;
+  color: #92a5b7;
+}
+.repo-tabs button[aria-pressed='true'] {
+  color: #a1e5ca;
+  border-color: #a1e5ca;
+}
+.repo-tabs span {
+  margin-left: auto;
+  color: #a1e5ca;
+  font-size: 0.72rem;
+}
+.repo-grid {
+  display: grid;
+  position: relative;
+  height: clamp(460px, calc(100dvh - 335px), 1100px);
+  grid-template-rows: minmax(0, 1fr);
+}
+.repo-side,
+.repo-viewer,
+.repo-detail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.repo-side {
+  background: #151d26;
+  border-right: 1px solid #2a3441;
+}
+.repo-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  transform: translateX(-50%);
+  cursor: col-resize;
+  touch-action: none;
+}
+.repo-resize:hover {
+  background: #91dbc656;
+}
+.repo-tree,
+.repo-source,
+.repo-scroll {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+.repo-tree {
+  padding: 3px;
+  color-scheme: dark;
+  --trees-bg: #151d26;
+}
+.repo-side .checkbox-label {
+  display: flex;
+  align-items: center;
+  color: #9bafbb;
+  font-size: 0.72rem;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+.repo-search {
+  padding: 10px 12px;
+  color: #95aaba;
+}
+.repo-search input:not([type='checkbox']) {
+  width: 100%;
+  padding: 7px 9px;
+  font-size: 0.75rem;
+}
+.repo-source {
+  background: #10151c;
+  --diffs-font-size: 12px;
+  --diffs-line-height: 20px;
+}
+.repo-source > img,
+.repo-source > audio,
+.repo-source > video {
+  display: block;
+  margin: 20px auto;
+  max-width: 95%;
+  max-height: 90%;
+  object-fit: contain;
+}
+.repo-source pre,
+.repo-message,
+.repo-confirm,
+.repo-error {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.repo-source > pre,
+.repo-markdown,
+.repo-confirm {
+  padding: 18px;
+}
+.repo-source > pre {
+  font-size: 0.76rem;
+  line-height: 1.6;
+}
+.repo-markdown {
+  max-width: 900px;
+  margin: auto;
+}
+.repo-bar {
+  padding: 7px 11px;
+  min-height: 42px;
+}
+.repo-bar strong,
+.repo-change span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-bar strong {
+  font-family: monospace;
+  font-weight: 500;
+  margin-right: auto;
+}
+.repo-bar code,
+.repo-outgoing code,
+.repo-log code {
+  color: #8fd7bd;
+}
+.repo-empty {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  color: #899eb0;
+  text-align: center;
+  padding: 24px;
+  min-height: 100px;
+}
+.repo-error {
+  color: #f1a7a3;
+  background: #3a2329;
+  padding: 10px 14px;
+  margin: 0;
+}
+.repo-form {
+  padding: 12px;
+}
+.repo-form textarea {
+  width: 100%;
+  resize: vertical;
+  margin-bottom: 7px;
+}
+.repo-form .repo-actions {
+  flex-wrap: wrap;
+}
+.repo-log {
+  display: grid;
+  width: 100%;
+  padding: 12px 14px;
+  gap: 6px;
+  text-align: left;
+  border-bottom: 1px solid #283441;
+  overflow-wrap: anywhere;
+}
+.repo-log strong {
+  font-size: 0.79rem;
+  font-weight: 500;
+}
+.repo-log time {
+  font-size: 0.68rem;
+}
+.repo-change {
+  padding: 4px 9px;
+  gap: 3px;
+}
+.repo-change > button:first-child {
+  flex: 1;
+  text-align: left;
+  font-size: 0.76rem;
+  padding: 6px 2px;
+}
+.repo-change code {
+  color: #efc079;
+}
+.repo-change code:is([data-status='A'], [data-status='?']) {
+  color: #91dabc;
+}
+.repo-change code[data-status='D'] {
+  color: #ec8b89;
+}
+.repo-log:hover,
+.repo-change:hover {
+  background: #1e2a35;
+}
+.repo-log.selected,
+.repo-change.selected {
+  background: #213833;
+  box-shadow: inset 2px 0 #86d5b9;
+}
+.repo-message {
+  padding: 10px 12px;
+  max-height: 100px;
+  overflow: auto;
+  flex-shrink: 0;
+}
+.repo-detail select {
+  margin: 0 12px 10px;
+}
+.repo-detail .repo-viewer {
+  flex: 1;
+}
+.repo-outgoing {
+  max-height: 40vh;
+  overflow: auto;
+  font-size: 0.8rem;
+}
+.repo-confirm {
+  font-size: 0.84rem;
+}
+@media (max-width: 760px) {
+  .repo-grid {
+    grid-template-columns: 100% !important;
+    grid-template-rows: 240px minmax(400px, 60dvh);
+    height: auto;
+  }
+  .repo-resize {
+    display: none;
+  }
+  .repo-side {
+    border-right: 0;
+    border-bottom: 1px solid #354452;
+  }
+  .repo-toolbar .repo-actions {
+    margin-left: 0;
+  }
+  .repo-tabs {
+    padding: 0 4px;
+    gap: 2px;
+  }
+  .repo-bar {
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .repo-bar strong {
+    max-width: calc(100% - 130px);
+  }
+  .repo-tabs span {
+    width: 100%;
+    padding: 6px;
+  }
+}

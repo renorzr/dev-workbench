@@ -525,3 +525,30 @@ export interface DeploymentReview {
 }
 
 export * from './attachments.js';
+
+export interface RepositoryChange {
+  path: string;
+  status: string;
+  staged: boolean;
+}
+export interface RepositoryCommit {
+  sha: string;
+  author: string;
+  date: string;
+  subject: string;
+}
+export interface RepositoryState {
+  destination: string;
+  branch: string;
+  head: string;
+  branches: { name: string; sha: string }[];
+  results: { ticketId: string; sha: string }[];
+  changes: RepositoryChange[];
+  token: string;
+  remote: string;
+  target: string;
+  ahead: number;
+  behind: number;
+  outgoing: RepositoryCommit[];
+  writable: boolean;
+}
