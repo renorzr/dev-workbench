@@ -225,10 +225,13 @@ it('keeps later untracked edits and staged-only changes even if the worktree sti
   }
 });
 
-it('preserves ordinary ignored local data but can reclaim generated dependency caches', async () => {
+it('reclaims ignored directories at any depth but protects standalone local files', async () => {
   const f = await setup();
   try {
-    await writeFile(join(f.repositoryPath, '.gitignore'), '.env\nnode_modules/\nempty-output/\n');
+    await writeFile(
+      join(f.repositoryPath, '.gitignore'),
+      '.env\n*.log\n*.tsbuildinfo\nnode_modules/\nqa/\n/game/.asset-public/\n/public/assets/cities\n',
+    );
     await git(f.repositoryPath, ['add', '.gitignore']);
     await git(f.repositoryPath, ['commit', '-m', 'Ignore generated files and local config']);
     const entry = await completed(f);
@@ -237,11 +240,22 @@ it('preserves ordinary ignored local data but can reclaim generated dependency c
     expect(source(f, entry.workspace.id).cleanupReason).toContain('忽略文件');
     const { rm } = await import('node:fs/promises');
     await rm(join(entry.workspace.path, '.env'));
-    await mkdir(join(entry.workspace.path, 'empty-output/nested'), { recursive: true });
+    for (const directory of ['qa/runs', 'game/qa', 'game/.asset-public', 'public/assets/cities']) {
+      const output = join(entry.workspace.path, directory);
+      await mkdir(output, { recursive: true });
+      await writeFile(join(output, 'generated'), 'temporary output');
+    }
+    await writeFile(join(entry.workspace.path, 'qa-install.log'), 'install');
+    await writeFile(join(entry.workspace.path, 'tsconfig.tsbuildinfo'), 'cache');
+    const external = join(f.root, 'shared-asset');
+    await writeFile(external, 'shared');
+    await symlink(external, join(entry.workspace.path, 'public/assets/cities/link'));
     await mkdir(join(entry.workspace.path, 'node_modules'));
     await writeFile(join(entry.workspace.path, 'node_modules/cache'), 'reproducible');
     await collect(f);
     expect(source(f, entry.workspace.id).resourceStatus).toBe('CLEANED');
+    expect(await exists(entry.workspace.path)).toBe(false);
+    expect(await readFile(external, 'utf8')).toBe('shared');
   } finally {
     await f.close();
   }

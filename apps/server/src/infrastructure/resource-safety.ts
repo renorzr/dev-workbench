@@ -1,5 +1,5 @@
 import { readdir, readFile, readlink, realpath, lstat, mkdtemp, rm } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { git } from './git.js';
 
@@ -12,20 +12,6 @@ export const retainedArtifactNames = new Set([
   'changes.json',
   'published-resources.json',
   'static-publication.json',
-]);
-const generatedDirectories = new Set([
-  'node_modules',
-  'dist',
-  'build',
-  'coverage',
-  '.next',
-  '.nuxt',
-  '.output',
-  '.cache',
-  '.vite',
-  '.pytest_cache',
-  '.mypy_cache',
-  '__pycache__',
 ]);
 const within = (path: string, parent: string) => path === parent || path.startsWith(parent + sep);
 
@@ -65,13 +51,6 @@ export async function workingTree(path: string) {
 }
 
 export async function assertDisposableIgnoredFiles(path: string) {
-  const emptyDirectory = async (directory: string): Promise<boolean> => {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !(await emptyDirectory(join(directory, entry.name))))
-        return false;
-    }
-    return true;
-  };
   const ignored = await git(path, [
     'ls-files',
     '--others',
@@ -82,15 +61,12 @@ export async function assertDisposableIgnoredFiles(path: string) {
   ]);
   for (const entry of ignored.split('\0').filter(Boolean)) {
     const name = entry.replace(/\/$/, '');
+    if (name.endsWith('.log') || name.endsWith('.tsbuildinfo')) continue;
     const metadata = await lstat(join(path, name));
-    // Removing a symlink never removes its target. Preserve ordinary ignored
-    // files (local data/credentials) unless under recognized generated folders.
-    if (metadata.isSymbolicLink()) continue;
-    if (
-      !name.split('/').some((part) => generatedDirectories.has(part)) &&
-      !(metadata.isDirectory() && (await emptyDirectory(join(path, name))))
-    )
-      throw new Error(`存在未保存的忽略文件或目录 ${name}，已保留工作区`);
+    // Git collapses ignored directories into one entry. Their contents belong
+    // to the disposable worktree. Keep standalone local files such as .env.
+    if (!metadata.isDirectory() && !metadata.isSymbolicLink())
+      throw new Error(`存在未保存的忽略文件 ${name}，已保留工作区`);
   }
   const stages = await git(path, ['ls-files', '--stage']);
   if (stages.split('\n').some((line) => line.startsWith('160000 ')))

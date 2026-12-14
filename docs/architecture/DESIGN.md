@@ -55,7 +55,7 @@ Ticket 默认采用 Issue 布局，主栏为需求正文和讨论，侧栏为授
 
 ResourceCleanup 由 Scheduler 在没有可执行写入和活动 Run 时调用，默认自动检查间隔为一分钟，手动请求通过 projects.cleanupRequestedAt 持久化。resource_cleanup_claims 与 project_write_claims / 验收登记共同约束项目写入；回收期间禁止领取新 Job，验收登记和部署阶段重试也检查回收占用。不会调用模型或中断现有执行。
 
-工作区记录 resourceStatus（ACTIVE / CLEANING / CLEANED / CLEANUP_FAILED / MISSING）、检查原因、回收时间、固定 resultId 和合并证据。要求 DEVELOPMENT Ticket DONE、当前成果存在完成的验收记录与有效验收 ref，成果提交确为默认分支祖先。使用独立 Git index 比较实际内容树和已保存成果，拒绝未保存工作树、独立暂存数据、普通忽略文件、子模块、Worktree 锁和运行进程引用。允许回收仍相对 HEAD 未提交但内容已完整保存的 Worktree，保留所有 Git 分支与成果 ref。路径必须位于该项目专用工作区目录并属于同一 Git common-dir，拒绝路径重定向、符号链接和嵌套挂载。仅识别的生成目录（如 node_modules / dist）和指向外部文件的链接可作为可回收忽略项，原链接目标保留。仍有可恢复任务或可用历史部署需要的工作区保留。
+工作区记录 resourceStatus（ACTIVE / CLEANING / CLEANED / CLEANUP_FAILED / MISSING）、检查原因、回收时间、固定 resultId 和合并证据。要求 DEVELOPMENT Ticket DONE、当前成果存在完成的验收记录与有效验收 ref，成果提交确为默认分支祖先。使用独立 Git index 比较实际内容树和已保存成果，拒绝未保存工作树、独立暂存数据、单独被忽略的普通文件、子模块、Worktree 锁和运行进程引用。允许回收仍相对 HEAD 未提交但内容已完整保存的 Worktree，保留所有 Git 分支与成果 ref。路径必须位于该项目专用工作区目录并属于同一 Git common-dir，拒绝路径重定向、符号链接和嵌套挂载。Git 整体忽略的目录（包括 qa、dist、node_modules）和已忽略的 *.log、*.tsbuildinfo 文件随 Ticket 工作区一并回收。删除符号链接时保留外部目标。仍有可恢复任务或可用历史部署需要的工作区保留。
 
 部署产物记录独立 artifactStatus / artifactCleanupReason / artifactCleanedAt。仅回收已验收且合并的 Ticket、确认部署进程结束并超过保留期的产物。保留当前部署、其最近可用回退版本及待恢复部署的前一产物；当前版本未确认时保留成功产物。检查排队部署引用、进程 cwd / 参数 / fd / mmap，并读取原验收地址的版本标识，仍提供该版本或无法确认时保留。删除构建产物与旧文件备份，保留部署行、版本标识、配置、冻结脚本、文件清单和日志。历史重部署在 Backend 拒绝已清理产物 / 工作区，前端关闭入口；Ticket 和关联 Action 的历史 Diff 使用 cleanupResultId 与原 baseCommit 从 Git 读取。
 
