@@ -2833,6 +2833,11 @@ function TicketDevelopmentControls({
           </button>
         </>
       )}
+      {job.status === 'FAILED' && job.error?.includes('成果尚未包含最新') && (
+        <span className="muted ticket-paused-hint">
+          恢复开发将自动同步主分支，按原回归范围验证后重新部署
+        </span>
+      )}
       {job.status === 'PAUSED' && (
         <span className="muted ticket-paused-hint">进度已保留，等待继续</span>
       )}

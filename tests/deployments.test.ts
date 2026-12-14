@@ -187,6 +187,70 @@ it('builds the actual Ticket workspace, verifies public version, and only then m
   }
 });
 
+it.each([
+  { advanced: true, dirty: false },
+  { advanced: false, dirty: false },
+  { advanced: true, dirty: true },
+])(
+  'resumes failed deployment with a new validation run only when main advanced ($advanced, tracked edits $dirty)',
+  async ({ advanced, dirty }) => {
+    const f = await deploymentFixture();
+    try {
+      await f.configure();
+      await writeFile(f.fail, 'fail');
+      if (dirty)
+        f.setDeveloperHook(async ({ cwd }) => {
+          await writeFile(join(cwd, 'README.md'), 'local work');
+        });
+      const ticket = f.createTicket();
+      await until(() => f.w.tasks.ticket(ticket.id).status === 'FAILED', 15000);
+      const failed = f.w.deployments.list(ticket.id)[0]!;
+      const priorCalls = f.calls();
+      await rm(f.fail);
+      if (advanced) {
+        await writeFile(join(f.repositoryPath, 'new-main.txt'), 'upstream');
+        await git(f.repositoryPath, ['add', 'new-main.txt']);
+        await git(f.repositoryPath, ['commit', '-m', 'Advance main']);
+      }
+      const main = await git(f.repositoryPath, ['rev-parse', 'main']);
+      let prompt = '';
+      f.setDeveloperHook(async (options) => {
+        prompt = options.prompt;
+        if (dirty && prompt.includes('上次部署的成果已落后')) {
+          // Simulate the Developer preserving tracked edits while integrating main.
+          await git(options.cwd, ['add', 'README.md']);
+          await git(options.cwd, ['commit', '-m', 'Preserve local work']);
+          await git(options.cwd, ['merge', '--no-edit', main]);
+        }
+      });
+      await f.w.scheduler.resume(f.project.id, failed.jobId);
+      await until(() => f.w.tasks.ticket(ticket.id).status === 'REVIEW', 12000);
+      const ready = f.w.deployments.list(ticket.id)[0]!;
+      expect(ready.status).toBe('READY');
+      expect(ready.workspaceId).toBe(failed.workspaceId);
+      expect(ready.resultId === failed.resultId).toBe(!advanced);
+      expect(f.calls()).toBe(priorCalls + Number(advanced));
+      if (advanced) {
+        expect(prompt).toContain('上次部署的成果已落后');
+        expect(prompt).toContain('本次验证范围：' + ticket.testScope);
+        const result = new Dependencies(f.store.db).result(ready.resultId!);
+        await git(f.repositoryPath, ['merge-base', '--is-ancestor', main, result.commit]);
+        expect(await git(f.repositoryPath, ['show', result.commit + ':result.txt'])).toBe(
+          'implemented',
+        );
+        if (dirty)
+          expect(await git(f.repositoryPath, ['show', result.commit + ':README.md'])).toBe(
+            'local work',
+          );
+        expect(await git(f.repositoryPath, ['rev-parse', 'main'])).toBe(main);
+      }
+    } finally {
+      await f.close();
+    }
+  },
+  35000,
+);
+
 it('missing configuration cannot become REVIEW, and a deployment Action reuses completed code without another model call', async () => {
   const f = await deploymentFixture();
   try {

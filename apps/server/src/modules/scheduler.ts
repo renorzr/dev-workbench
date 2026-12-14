@@ -305,6 +305,18 @@ export class Scheduler {
       this.pumping.delete(projectId);
     }
   }
+  private async mergeMain(path: string, main: string) {
+    try {
+      await git(path, ['merge', '--no-overwrite-ignore', '--no-edit', '--no-ff', main], undefined, {
+        GIT_AUTHOR_NAME: 'Workbench',
+        GIT_AUTHOR_EMAIL: 'workbench@localhost',
+        GIT_COMMITTER_NAME: 'Workbench',
+        GIT_COMMITTER_EMAIL: 'workbench@localhost',
+      });
+    } catch (error) {
+      if (!(await git(path, ['ls-files', '--unmerged']))) throw error;
+    }
+  }
   private async prepare(job: Job, run: Run): Promise<Workspace> {
     let workspace = job.workspaceId
       ? this.db.select().from(workspaces).where(eq(workspaces.id, job.workspaceId)).get()
@@ -386,16 +398,7 @@ export class Scheduler {
           'rev-parse',
           `refs/heads/${project.defaultBranch}^{commit}`,
         ]);
-        try {
-          await git(path, ['merge', '--no-edit', '--no-ff', main], undefined, {
-            GIT_AUTHOR_NAME: 'Workbench',
-            GIT_AUTHOR_EMAIL: 'workbench@localhost',
-            GIT_COMMITTER_NAME: 'Workbench',
-            GIT_COMMITTER_EMAIL: 'workbench@localhost',
-          });
-        } catch (error) {
-          if (!(await git(path, ['ls-files', '--unmerged']))) throw error;
-        }
+        await this.mergeMain(path, main);
       }
       const integratedBase = await git(path, ['rev-parse', 'HEAD']);
       this.db
@@ -570,6 +573,27 @@ export class Scheduler {
       const previous = run.previousRunId
         ? this.db.select().from(runs).where(eq(runs.id, run.previousRunId)).get()
         : null;
+      let syncInstructions = '';
+      if (ticket && previous?.jobId === job.id && previous.resumeContext?.syncOnResume) {
+        const project = this.projectManager.get(job.projectId);
+        if (
+          workspace.branch === project.defaultBranch ||
+          (await git(workspace.path, ['symbolic-ref', '--short', 'HEAD'])) !== workspace.branch
+        )
+          throw new DomainError('WORKSPACE_CHANGED', '当前分支与 Ticket 工作区不符，已停止同步');
+        const main = await git(workspace.path, [
+          'rev-parse',
+          '--verify',
+          `refs/heads/${project.defaultBranch}^{commit}`,
+        ]);
+        // Let the developer integrate overlapping or staged edits without resetting the index.
+        if (
+          !snapshot.status.split('\n').some((line) => line && !line.startsWith('?? ')) &&
+          !(await this.acceptances.mainline.ancestor(workspace.path, main, snapshot.head))
+        )
+          await this.mergeMain(workspace.path, main);
+        syncInstructions = `上次部署的成果已落后。本轮只在当前 Ticket 工作区核对并完成同步最新主分支 refs/heads/${project.defaultBranch}（当前为 ${main}），如尚未合入请执行合并，保留全部已有修改，解决冲突并按原回归范围验证整合结果。不得重做已完成的开发、丢弃修改、切换或写入主分支。\n`;
+      }
       const fileContext = executionFileContext({
         projectRoot: this.projectManager.get(job.projectId).repositoryPath,
         workspaceRoot: workspace.path,
@@ -620,7 +644,7 @@ export class Scheduler {
         })
         .join(
           '; ',
-        )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${ticketPolicy && !ticketPolicy.willDeploy ? '本项目不自动部署。' : testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback（verify 和 rollback 各自可显式设为布尔值 false，测试环境按要求关闭后不得补跑 HTTPS 探测或回滚）、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。按配方决定是否验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${answerContext}\n${executionInstructions}${ticketPolicy ? '\n' + evidence + '\n' + ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? '\n' + actionTestInstructions(testPolicy) : ''}`;
+        )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${ticketPolicy && !ticketPolicy.willDeploy ? '本项目不自动部署。' : testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback（verify 和 rollback 各自可显式设为布尔值 false，测试环境按要求关闭后不得补跑 HTTPS 探测或回滚）、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。按配方决定是否验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${syncInstructions}${answerContext}\n${executionInstructions}${ticketPolicy ? '\n' + evidence + '\n' + ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? '\n' + actionTestInstructions(testPolicy) : ''}`;
       let prompt = basePrompt;
       for (let round = 0; ; round++) {
         if (this.closing) throw new Error('工作台正在关闭，停止执行');
@@ -1838,21 +1862,35 @@ export class Scheduler {
       void this.pump(projectId);
       return this.tasks.job(jobId);
     }
+    let syncOnResume = false;
     if (
       !automatic &&
       deployment?.stopConfirmed &&
       deployment.runId === lastRun?.id &&
       ['FAILED', 'INTERRUPTED'].includes(deployment.status)
     ) {
-      const run = requireValue(
-        this.db.select().from(runs).where(eq(runs.id, deployment.runId)).get(),
-      );
-      const promise = this.restartDelivery(job, run, deployment.id, false).finally(() =>
-        this.active.delete(job.id),
-      );
-      this.active.set(job.id, promise);
-      void promise.catch(() => {});
-      return this.tasks.job(job.id);
+      // A deployment retry reuses an immutable result. If main moved, only a
+      // new development run can validate and capture the integrated source.
+      if (job.jobType === 'TICKET' && deployment.resultId) {
+        const result = new Dependencies(this.db).result(deployment.resultId);
+        try {
+          await this.acceptances.mainline.assertContainsMain(projectId, result.commit);
+        } catch (error) {
+          if (!(error instanceof DomainError && error.code === 'MAINLINE_STALE')) throw error;
+          syncOnResume = true;
+        }
+      }
+      if (!syncOnResume) {
+        const promise = this.restartDelivery(
+          job,
+          requireValue(lastRun),
+          deployment.id,
+          false,
+        ).finally(() => this.active.delete(job.id));
+        this.active.set(job.id, promise);
+        void promise.catch(() => {});
+        return this.tasks.job(job.id);
+      }
     }
     if (
       this.db.select().from(projectClaims).where(eq(projectClaims.projectId, projectId)).get()
@@ -1898,6 +1936,7 @@ export class Scheduler {
             resumeContext: {
               ...previous.resumeContext,
               confirmedSnapshot: current,
+              syncOnResume,
               userConfirmedChanged: confirmChanged,
               ...(question?.resolved && question.runId === previous.id
                 ? { answerResumeQuestionId: question.id }
