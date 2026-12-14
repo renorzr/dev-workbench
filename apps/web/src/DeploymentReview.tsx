@@ -1,3 +1,4 @@
+import { TicketNumber, ticketNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import type { Project, DeploymentReview, TestScope } from '@workbench/shared';
@@ -184,8 +185,9 @@ export function ProjectDeploymentBar({
               className="deployment-ticket-link"
               href={`/projects/${project.id}/tickets/${current.ticketId}`}
             >
-              T-{current.ticketId.slice(0, 8).toUpperCase()} · {current.ticketTitle}
+              {current.ticketTitle}
             </a>
+            <TicketNumber id={current.ticketId} />
             <span className="muted">
               提交 {current.commit?.slice(0, 12) ?? '未记录'}
               {!current.latestResult ? ' · 该 Ticket 的历史成果' : ''}
@@ -220,12 +222,13 @@ export function ProjectDeploymentBar({
               <article
                 className="deployment-candidate"
                 key={candidate.ticketId}
-                aria-label={`T-${candidate.ticketId.slice(0, 8).toUpperCase()}`}
+                aria-label={ticketNumber(candidate.ticketId)}
               >
                 <div>
                   <a href={`/projects/${project.id}/tickets/${candidate.ticketId}`}>
-                    T-{candidate.ticketId.slice(0, 8).toUpperCase()} · {candidate.title}
+                    {candidate.title}
                   </a>
+                  <TicketNumber id={candidate.ticketId} />
                   <DeploymentStateBadge
                     review={review}
                     ticketId={candidate.ticketId}

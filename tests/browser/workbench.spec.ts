@@ -239,13 +239,43 @@ for (const authorized of [false, true])
     await page.reload();
     const saved = page.locator('.ticket-draft-card').last();
     await expect(saved.getByRole('button', { name: '查看 Ticket' })).toBeVisible();
+    const chatUrl = page.url();
+    let copiedFromChat = '';
+    if (!authorized) {
+      await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+      await saved.getByRole('button', { name: /^复制 T-[0-9A-F]{8}$/ }).click();
+      await expect(saved.getByRole('status')).toHaveText(/^已复制 T-[0-9A-F]{8}$/);
+      copiedFromChat = await page.evaluate(() => navigator.clipboard.readText());
+      await expect(page).toHaveURL(chatUrl);
+    }
     await saved.getByRole('button', { name: '查看 Ticket' }).click();
     if (authorized)
       await expect(page.getByRole('button', { name: '验收完成' })).toBeVisible({ timeout: 10000 });
-    else
+    else {
       await expect(page.getByRole('button', { name: '批准并执行' })).toBeVisible({
         timeout: 10000,
       });
+      const detailUrl = page.url();
+      const ticketId = new URL(detailUrl).pathname.split('/').at(-1)!;
+      const number = `T-${ticketId.slice(0, 8).toUpperCase()}`;
+      expect(copiedFromChat).toBe(number);
+      await page.evaluate(() => navigator.clipboard.writeText(''));
+      await page
+        .locator('.issue-number')
+        .getByRole('button', { name: `复制 ${number}` })
+        .click();
+      await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(number);
+
+      await page.goto(`/projects/${projectId}/tickets`);
+      const listUrl = page.url();
+      const row = page.locator('.ticket-row').filter({ hasText: number });
+      await page.evaluate(() => navigator.clipboard.writeText(''));
+      await row.getByRole('button', { name: `复制 ${number}` }).click();
+      await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(number);
+      await expect(page).toHaveURL(listUrl);
+      await row.getByRole('button', { name: new RegExp(`^打开 ${number} `) }).click();
+      await expect(page).toHaveURL(detailUrl);
+    }
   });
 
 test('execution logs update in place, recover from a failed fetch and retain history independently of the project snapshot', async ({
@@ -813,8 +843,10 @@ if(process.argv[2]==='publish'){await copyFile(a+'/index.html',${JSON.stringify(
       })
     ).json();
     await page.goto(`/projects/${project.id}/tickets/${ticket.id}`);
-    await expect(page.getByRole('region', { name: '本地部署' })).toBeVisible();
-    await expect(page.getByText(/正在构建中/)).toBeVisible();
+    const deploymentPanel = page.getByRole('region', { name: '本地部署' });
+    await expect(
+      deploymentPanel.getByRole('status').getByText('构建中', { exact: true }),
+    ).toBeVisible();
     const premature = await page.request.patch(`/api/tickets/${ticket.id}`, {
       data: { status: 'DONE' },
     });

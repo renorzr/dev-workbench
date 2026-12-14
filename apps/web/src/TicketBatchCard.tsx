@@ -1,3 +1,4 @@
+import { TicketNumber } from './TicketNumber';
 import { RegressionScope } from './RegressionScope';
 import { useState } from 'react';
 import type { Message, TestScope } from '@workbench/shared';
@@ -47,9 +48,12 @@ export function TicketBatchCard({
               : '无'}
           </p>
           {item.ticketId && (
-            <button className="button" onClick={() => openTicket(item.ticketId!)}>
-              查看 Ticket T-{item.ticketId.slice(0, 8).toUpperCase()}
-            </button>
+            <div className="draft-created">
+              <TicketNumber id={item.ticketId} />
+              <button className="button" onClick={() => openTicket(item.ticketId!)}>
+                查看 Ticket
+              </button>
+            </div>
           )}
         </article>
       ))}

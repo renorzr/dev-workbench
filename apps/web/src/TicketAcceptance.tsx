@@ -1,3 +1,4 @@
+import { TicketNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import type { Project, Ticket, TicketAcceptanceDetail, TestScope } from '@workbench/shared';
 import { api } from './api';
@@ -345,9 +346,9 @@ export function TicketAcceptance({
             {unaccepted.map((input) => (
               <li key={input.ticketId}>
                 <a href={`/projects/${ticket.projectId}/tickets/${input.ticketId}`}>
-                  T-{input.ticketId.slice(0, 8).toUpperCase()} · {input.title}
+                  {input.title}
                 </a>{' '}
-                · 成果 {input.resultId.slice(0, 8)}
+                <TicketNumber id={input.ticketId} /> · 成果 {input.resultId.slice(0, 8)}
               </li>
             ))}
           </ul>

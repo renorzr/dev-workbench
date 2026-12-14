@@ -1,3 +1,4 @@
+import { TicketNumber, ticketNumber } from './TicketNumber';
 import { useEffect, useRef, useState } from 'react';
 import type { Ticket } from '@workbench/shared';
 
@@ -61,20 +62,23 @@ export function ProjectStatus({
         aria-hidden={!tickets.length || !capacity}
       >
         {tickets.slice(0, capacity).map((ticket) => (
-          <button
-            type="button"
+          <div
             key={ticket.id}
-            className={`project-attention-ticket attention-${ticket.status.toLowerCase()}`}
-            aria-label={`打开 T-${ticket.id.slice(0, 8).toUpperCase()} ${ticket.title}`}
+            className={`project-attention-ticket attention-${ticket.status.toLowerCase()} ticket-clickable`}
             title={ticket.title}
-            onClick={() => openTicket(ticket.id)}
           >
+            <button
+              type="button"
+              className="ticket-open-hit-area"
+              aria-label={`打开 ${ticketNumber(ticket.id)} ${ticket.title}`}
+              onClick={() => openTicket(ticket.id)}
+            />
             <span className="project-attention-meta">
-              <code>T-{ticket.id.slice(0, 8).toUpperCase()}</code>
+              <TicketNumber id={ticket.id} />
               <span>{statusLabels[ticket.status] ?? ticket.status}</span>
             </span>
             <strong>{ticket.title}</strong>
-          </button>
+          </div>
         ))}
       </nav>
     </>

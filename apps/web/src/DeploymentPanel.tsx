@@ -1,3 +1,4 @@
+import { TicketNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import type { Project, Ticket, DeploymentReview } from '@workbench/shared';
@@ -206,9 +207,9 @@ export function DeploymentPanel({
         <p className="deployment-owner">
           生效版本
           <a href={`/projects/${project.id}/tickets/${deploymentReview.current.ticketId}`}>
-            T-{deploymentReview.current.ticketId.slice(0, 8).toUpperCase()} ·{' '}
             {deploymentReview.current.ticketTitle}
           </a>
+          <TicketNumber id={deploymentReview.current.ticketId} />
           <DeploymentStateBadge
             review={deploymentReview}
             ticketId={ticket.id}
@@ -219,7 +220,9 @@ export function DeploymentPanel({
       {ticket.status === 'REVIEW' && candidate && candidate.mode !== 'CURRENT' && (
         <SwitchTicketDeployment compact candidate={candidate} projectId={project.id} />
       )}
-      {current && !currentResultMatches && <p className="amber-text">旧成果生效，尚未部署最新待验收版本。</p>}
+      {current && !currentResultMatches && (
+        <p className="amber-text">旧成果生效，尚未部署最新待验收版本。</p>
+      )}
       {current ? (
         <p>
           <a className="button primary" href={reviewUrl!.href} target="_blank" rel="noreferrer">

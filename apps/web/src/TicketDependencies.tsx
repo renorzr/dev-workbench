@@ -1,3 +1,4 @@
+import { TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import type { Ticket } from '@workbench/shared';
 import { api } from './api';
@@ -74,9 +75,10 @@ export function TicketDependencies({
     }
   };
   const link = (item: Summary) => (
-    <a href={`/projects/${ticket.projectId}/tickets/${item.id}`}>
-      {item.title} · T-{item.id.slice(0, 8).toUpperCase()}
-    </a>
+    <>
+      <a href={`/projects/${ticket.projectId}/tickets/${item.id}`}>{item.title}</a>{' '}
+      <TicketNumber id={item.id} />
+    </>
   );
   return (
     <section className="ticket-dependencies" aria-label="Ticket 依赖">
@@ -132,7 +134,7 @@ export function TicketDependencies({
                   <ul>
                     {Object.entries(detail.usedInputs).map(([key, value]) => (
                       <li key={key}>
-                        T-{key.slice(0, 8).toUpperCase()} · {value.slice(0, 8)}
+                        <TicketNumber id={key} /> · {value.slice(0, 8)}
                       </li>
                     ))}
                   </ul>
@@ -166,20 +168,23 @@ export function TicketDependencies({
             {tickets
               .filter((t) => t.id !== ticket.id && t.purpose === 'DEVELOPMENT')
               .map((t) => (
-                <label key={t.id}>
-                  <input
-                    type="checkbox"
-                    checked={selection.includes(t.id)}
-                    onChange={(e) =>
-                      setSelection(
-                        e.target.checked
-                          ? [...selection, t.id]
-                          : selection.filter((id) => id !== t.id),
-                      )
-                    }
-                  />
-                  {t.title} · T-{t.id.slice(0, 8).toUpperCase()}
-                </label>
+                <div className="dependency-option" key={t.id}>
+                  <label className="dependency-choice">
+                    <input
+                      type="checkbox"
+                      checked={selection.includes(t.id)}
+                      onChange={(e) =>
+                        setSelection(
+                          e.target.checked
+                            ? [...selection, t.id]
+                            : selection.filter((id) => id !== t.id),
+                        )
+                      }
+                    />
+                    {t.title} · {ticketNumber(t.id)}
+                  </label>
+                  <TicketNumberCopy id={t.id} />
+                </div>
               ))}
           </div>
           <button className="button primary" disabled={saving} onClick={() => void save()}>

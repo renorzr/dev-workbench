@@ -1,3 +1,4 @@
+import { TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
 import { RegressionScope } from './RegressionScope';
 import { useState, useEffect, useRef, useCallback, type ReactNode, type FormEvent } from 'react';
 import {
@@ -1358,7 +1359,7 @@ function TicketDraftCard({
         <div className="draft-created">
           <span>
             <CheckCircle2 size={15} />
-            T-{short(draft.ticketId)}
+            <TicketNumber id={draft.ticketId} />
           </span>
           <button className="button" onClick={() => openTicket(draft.ticketId!)}>
             查看 Ticket
@@ -1469,16 +1470,21 @@ function ContextPanel({
           {current && <span className="tiny-dot" />}
         </div>
         {current ? (
-          <button
-            className="current-task"
-            onClick={() =>
-              detail(current.jobType === 'TICKET' ? 'tickets' : 'actions', current.targetId)
-            }
-          >
+          <div className="current-task ticket-clickable">
+            <button
+              type="button"
+              className="ticket-open-hit-area"
+              aria-label={`查看 ${title(current)} 的执行过程`}
+              onClick={() =>
+                detail(current.jobType === 'TICKET' ? 'tickets' : 'actions', current.targetId)
+              }
+            />
             <div>
-              <code>
-                {current.jobType === 'TICKET' ? 'T' : 'A'}-{short(current.targetId)}
-              </code>
+              {current.jobType === 'TICKET' ? (
+                <TicketNumber id={current.targetId} />
+              ) : (
+                <code>A-{short(current.targetId)}</code>
+              )}
               <Badge status={current.status} />
             </div>
             <strong>{title(current)}</strong>
@@ -1486,10 +1492,9 @@ function ContextPanel({
               <span />
             </div>
             <small>
-              <Terminal size={12} />
-              查看执行过程
+              <Terminal size={12} /> 查看执行过程
             </small>
-          </button>
+          </div>
         ) : (
           <div className="idle-state">
             <Circle size={17} />
@@ -1510,14 +1515,20 @@ function ContextPanel({
             <span className="number-label">{waiting.length}</span>
           </div>
           {waiting.slice(0, 3).map((t) => (
-            <button className="attention-task" key={t.id} onClick={() => detail('tickets', t.id)}>
+            <div className="attention-task ticket-clickable" key={t.id}>
+              <button
+                type="button"
+                className="ticket-open-hit-area"
+                aria-label={`打开 ${ticketNumber(t.id)} ${t.title}`}
+                onClick={() => detail('tickets', t.id)}
+              />
               <div>
                 <TicketIcon size={14} />
-                <code>T-{short(t.id)}</code>
+                <TicketNumber id={t.id} />
               </div>
               <strong>{t.title}</strong>
               <Badge status={t.status} />
-            </button>
+            </div>
           ))}
         </section>
       )}
@@ -1627,15 +1638,19 @@ function TicketsPanel({
             <span>创建时间</span>
           </div>
           {filtered.map((t) => (
-            <button key={t.id} className="ticket-row" onClick={() => navigate(t.id)}>
+            <div key={t.id} className="ticket-row ticket-clickable">
+              <button
+                type="button"
+                className="ticket-open-hit-area"
+                aria-label={`打开 ${ticketNumber(t.id)} ${t.title}`}
+                onClick={() => navigate(t.id)}
+              />
               <div>
                 <TicketIcon size={17} />
                 <span>
                   <strong>{t.title}</strong>
-                  <code>
-                    T-{short(t.id)}
-                    {t.purpose === 'INTERACTION' ? ' · 执行交互' : ''}
-                  </code>
+                  <TicketNumber id={t.id} />
+                  {t.purpose === 'INTERACTION' && <small className="muted"> · 执行交互</small>}
                 </span>
               </div>
               <div className="ticket-status-badges">
@@ -1660,7 +1675,7 @@ function TicketsPanel({
                 )}
               </span>
               <time>{formatDate(t.createdAt)}</time>
-            </button>
+            </div>
           ))}
         </div>
       ) : (
@@ -1909,12 +1924,14 @@ function TicketDetail({
       )}
       <button className="back-button" onClick={back}>
         Tickets <ChevronRight size={13} />
-        <code>T-{short(ticket.id)}</code>
       </button>
       <div className="detail-heading">
         <div>
           <h2>
-            {ticket.title} <span className="issue-number">#{short(ticket.id)}</span>
+            {ticket.title}{' '}
+            <span className="issue-number">
+              <TicketNumber id={ticket.id} />
+            </span>
           </h2>
           <div className="issue-meta">
             <Badge status={ticket.status} />
@@ -3119,9 +3136,11 @@ function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execut
                           等待依赖：{snapshot.dependencyStates[job.targetId]!.reasons.join('；')}
                         </p>
                       )}
-                    <code>
-                      {job.jobType === 'TICKET' ? 'T' : 'A'}-{short(job.targetId)}
-                    </code>
+                    {job.jobType === 'TICKET' ? (
+                      <TicketNumber id={job.targetId} />
+                    ) : (
+                      <code>A-{short(job.targetId)}</code>
+                    )}
                   </div>
                   {job.status === 'PENDING' && (
                     <label className="priority-select">
@@ -3299,7 +3318,9 @@ function Knowledge({ projectId }: { projectId: string }) {
               <h3 className="section-subtitle">执行摘要</h3>
               {data.summaries.map((s, i) => (
                 <details className="knowledge-card" key={i}>
-                  <summary>Ticket {short(s.ticketId)}</summary>
+                  <summary>
+                    <TicketNumber id={s.ticketId} />
+                  </summary>
                   <RenderMarkdown text={s.content} />
                 </details>
               ))}
@@ -3754,6 +3775,9 @@ function ActionForm({
     ),
     [interrupt, setInterrupt] = useState(false),
     [busy, setBusy] = useState(false);
+  const workspaceTicketId = snapshot.workspaces.find(
+    (workspace) => workspace.id === workspaceId,
+  )?.ticketId;
   return (
     <Modal title="创建维护 Action" close={close}>
       <form
@@ -3809,19 +3833,26 @@ function ActionForm({
           </select>
         </label>
         {mode !== 'ISOLATED_WRITE' && (
-          <label>
-            目标工作区
-            <select value={workspaceId} onChange={(e) => setWorkspaceId(e.target.value)}>
-              {snapshot.workspaces
-                .filter((w) => !w.resourceStatus || w.resourceStatus === 'ACTIVE')
-                .map((w) => (
-                  <option value={w.id} key={w.id}>
-                    {w.kind === 'PRIMARY' ? '主仓库' : `Ticket ${short(w.ticketId ?? w.id)}`} ·{' '}
-                    {w.branch}
-                  </option>
-                ))}
-            </select>
-          </label>
+          <div className="action-workspace-picker">
+            <label>
+              目标工作区
+              <select value={workspaceId} onChange={(e) => setWorkspaceId(e.target.value)}>
+                {snapshot.workspaces
+                  .filter((w) => !w.resourceStatus || w.resourceStatus === 'ACTIVE')
+                  .map((w) => (
+                    <option value={w.id} key={w.id}>
+                      {w.kind === 'PRIMARY'
+                        ? '主仓库'
+                        : w.ticketId
+                          ? ticketNumber(w.ticketId)
+                          : short(w.id)}{' '}
+                      · {w.branch}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            {workspaceTicketId && <TicketNumberCopy id={workspaceTicketId} />}
+          </div>
         )}
         <RegressionScope ticket value={testScope} onChange={setTestScope} disabled={busy} />
         <label className="authorization-option">
