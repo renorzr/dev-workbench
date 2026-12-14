@@ -4162,15 +4162,6 @@ code.execution-command {
   }
 }
 
-.project-deployment-bar {
-  margin: 0 0 18px;
-  padding: 14px 18px;
-  background: #151e27;
-  border: 1px solid #2d3c47;
-  border-radius: 10px;
-}
-.project-deployment-summary,
-.deployment-candidate > div:first-child,
 .ticket-status-badges,
 .deployment-owner {
   display: flex;
@@ -4178,16 +4169,6 @@ code.execution-command {
   align-items: center;
   gap: 9px;
   min-width: 0;
-}
-.project-deployment-summary > strong {
-  font-size: 0.8rem;
-  color: #b7c7d4;
-}
-.deployment-ticket-link {
-  overflow-wrap: anywhere;
-}
-.project-deployment-summary > .muted {
-  font-size: 0.75rem;
 }
 .deployment-live-badge {
   display: inline-flex;
@@ -4198,17 +4179,6 @@ code.execution-command {
   font-size: 0.7rem;
   white-space: nowrap;
 }
-.deployment-candidates {
-  margin-top: 14px;
-  border-top: 1px solid #2d3c47;
-  padding-top: 10px;
-}
-.deployment-candidate {
-  border-top: 1px solid #2d3c47;
-  padding: 13px 0;
-  overflow-wrap: anywhere;
-}
-.deployment-candidate > p,
 .deployment-switch-control > p {
   margin: 8px 0;
   font-size: 0.8rem;
@@ -4219,19 +4189,6 @@ code.execution-command {
 .deployment-owner {
   overflow-wrap: anywhere;
 }
-@media (max-width: 720px) {
-  .project-deployment-bar {
-    padding: 12px;
-  }
-  .project-deployment-summary {
-    align-items: flex-start;
-  }
-  .project-deployment-summary > strong,
-  .deployment-ticket-link {
-    flex-basis: 100%;
-  }
-}
-
 .regression-scope-control {
   margin: 12px 0;
   max-width: 650px;

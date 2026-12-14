@@ -84,11 +84,7 @@ import { RunActivity } from './RunActivity';
 import { DeploymentPanel } from './DeploymentPanel';
 import { runIsActive } from './execution-log';
 import { ProjectStatus } from './ProjectStatus';
-import {
-  useDeploymentReview,
-  ProjectDeploymentBar,
-  DeploymentStateBadge,
-} from './DeploymentReview';
+import { useDeploymentReview, DeploymentStateBadge } from './DeploymentReview';
 import type { DeploymentReview } from '@workbench/shared';
 const Repository = lazy(() => import('./Repository'));
 type View =
@@ -229,7 +225,6 @@ export default function App() {
     view = (parts[2] ?? 'assistant') as View,
     detailId = parts[3];
   const project = projects.find((p) => p.id === projectId);
-  const deployment = useDeploymentReview(project);
   const navigate = useCallback((next: string) => {
     history.pushState({}, '', next);
     setPath(next);
@@ -606,13 +601,6 @@ export default function App() {
                 </button>
               </div>
             </div>
-            {view !== 'code' && (
-              <ProjectDeploymentBar
-                project={snapshot.project}
-                review={deployment.review}
-                error={deployment.error}
-              />
-            )}
             <div className={`workspace-content ${view === 'assistant' ? 'chat-layout' : ''}`}>
               {view === 'assistant' ? (
                 <>
@@ -633,7 +621,6 @@ export default function App() {
               ) : view === 'tickets' ? (
                 <TicketsPanel
                   snapshot={snapshot}
-                  deploymentReview={deployment.review}
                   selectedId={detailId}
                   execute={execute}
                   navigate={(id) => navigate(`/projects/${projectId}/tickets${id ? '/' + id : ''}`)}
@@ -1573,14 +1560,12 @@ function ContextPanel({
 
 function TicketsPanel({
   snapshot,
-  deploymentReview,
   selectedId,
   execute,
   navigate,
   create,
 }: {
   snapshot: Snapshot;
-  deploymentReview: DeploymentReview | null;
   selectedId?: string;
   execute: Execute;
   navigate: (id?: string) => void;
@@ -1588,6 +1573,7 @@ function TicketsPanel({
 }) {
   const [filter, setFilter] = useState('ALL'),
     [query, setQuery] = useState('');
+  const deploymentReview = useDeploymentReview(snapshot.project);
   const ticket = snapshot.tickets.find((t) => t.id === selectedId);
   if (ticket)
     return (

@@ -38,7 +38,8 @@ async function setup(page: Page, name: string) {
     second = await create('Second review feature');
   await page.goto(`/projects/${project.id}/tickets`);
   const bar = page.getByRole('region', { name: '当前生效部署', exact: true });
-  await expect(bar.locator('.project-deployment-summary')).toContainText('Second review feature');
+  await expect(page.locator('.deployment-live-badge')).toBeVisible();
+  await expect(bar).toHaveCount(0);
   return { site, project, first, second, create, bar };
 }
 test('marks the live Ticket in the list and switches shared preview without accepting either Ticket', async ({
@@ -49,13 +50,12 @@ test('marks the live Ticket in the list and switches shared preview without acce
     secondRow = page.locator('.ticket-row').filter({ hasText: 'Second review feature' });
   await expect(secondRow.locator('.deployment-live-badge')).toHaveText('当前生效');
   await expect(firstRow.locator('.deployment-live-badge')).toHaveCount(0);
-  await f.bar.getByRole('button', { name: '切换验收版本', exact: true }).click();
-  const candidate = f.bar.getByRole('article', {
-    name: `T-${f.first.id.slice(0, 8).toUpperCase()}`,
-    exact: true,
-  });
-  await candidate.getByRole('button', { name: '切换到此 Ticket', exact: true }).click();
-  await expect(f.bar.locator('.project-deployment-summary')).toContainText('First review feature');
+  await page.goto(`/projects/${f.project.id}/tickets/${f.first.id}`);
+  const firstPanel = page.getByRole('region', { name: '本地部署', exact: true });
+  await firstPanel.getByRole('button', { name: '切换到此 Ticket', exact: true }).click();
+  await expect(firstPanel.getByRole('link', { name: '打开验收页面', exact: true })).toBeVisible();
+  await expect(f.bar).toHaveCount(0);
+  await page.goto(`/projects/${f.project.id}/tickets`);
   expect(
     (await (await page.request.get(f.site.url + '/.workbench-deployment.json')).json()).ticketId,
   ).toBe(f.first.id);
