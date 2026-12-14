@@ -1,12 +1,20 @@
 import { createApp } from '../../apps/server/src/app.js';
-import { TestRuntime } from '../helpers.js';
+import { existsSync } from 'node:fs';
+import { TestRuntime, until } from '../helpers.js';
 import { rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
+class BrowserRuntime extends TestRuntime {
+  override async run(options: Parameters<TestRuntime['run']>[0]) {
+    if (options.role === 'MONITOR' && options.prompt.includes('BROWSER_HOLD_ANALYSIS'))
+      await until(() => !existsSync(resolve(options.cwd, '../hold-analysis')), 15000);
+    return super.run(options);
+  }
+}
 const { app, workbench } = await createApp({
   webRoot: process.env.E2E_WEB_ROOT,
   databasePath: ':memory:',
   runtimeFactory: () =>
-    new TestRuntime(async (options) => {
+    new BrowserRuntime(async (options) => {
       if (
         options.role === 'DEVELOPER' &&
         /BROWSER_(?:LIVE|ENDED)_ANSWER/.test(options.prompt) &&

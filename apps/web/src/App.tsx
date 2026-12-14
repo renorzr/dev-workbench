@@ -1838,6 +1838,11 @@ function TicketDetail({
   }, [tab, ticket.id, snapshot.runs.map((r) => r.updatedAt).join(',')]);
   const current = plans.find((p) => p.id === ticket.currentPlanId);
   const question = ticket.pendingQuestion;
+  const [authorizing, setAuthorizing] = useState(false);
+  const canPreauthorize =
+    ticket.purpose === 'DEVELOPMENT' &&
+    ticket.executionAuthorization === 'REQUIRES_APPROVAL' &&
+    ['CREATED', 'ANALYZING', 'NEEDS_INFO', 'CHANGES_REQUESTED'].includes(ticket.status);
   const canRevise = ['AWAITING_APPROVAL', 'REVIEW', 'PLAN_READY', 'QUEUED', 'FAILED'].includes(
     ticket.status,
   );
@@ -2303,7 +2308,9 @@ function TicketDetail({
             <p className="issue-muted">
               {ticket.executionAuthorization === 'AUTHORIZED'
                 ? '当前 Ticket 可按方案进入开发队列。'
-                : '方案分析完成后，由你明确批准开发。'}
+                : canPreauthorize
+                  ? '提前授权后，方案生成且依赖就绪时自动开始开发。'
+                  : '方案分析完成后，由你明确批准开发。'}
             </p>
             {ticket.status === 'AWAITING_APPROVAL' && current ? (
               <RegressionScope ticket value={approvalScope} onChange={setApprovalScope} />
@@ -2311,6 +2318,29 @@ function TicketDetail({
               ticket.purpose === 'DEVELOPMENT' && (
                 <p>回归范围 · {regressionScopeLabels[ticket.testScope ?? 'TARGETED']}</p>
               )
+            )}
+            {canPreauthorize && (
+              <button
+                className="button primary"
+                disabled={authorizing}
+                onClick={async () => {
+                  setAuthorizing(true);
+                  try {
+                    await execute(
+                      () =>
+                        api(`/api/tickets/${ticket.id}`, 'PATCH', {
+                          executionAuthorization: 'AUTHORIZED',
+                        }),
+                      '已授权开发',
+                    );
+                  } finally {
+                    setAuthorizing(false);
+                  }
+                }}
+              >
+                <Check size={16} />
+                提前授权开发
+              </button>
             )}
             {ticket.status === 'AWAITING_APPROVAL' && current && (
               <button
