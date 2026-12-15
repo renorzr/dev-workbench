@@ -244,6 +244,41 @@ export class ResourceCleanup {
       }
     return keep;
   }
+  // A later acceptance supersedes earlier attempts to deploy or integrate this
+  // Ticket. Keep the failure history, but never retry it against recycled files.
+  superseded(job: typeof jobs.$inferSelect, action: typeof actions.$inferSelect) {
+    if (
+      job.jobType !== 'ACTION' ||
+      job.status !== 'FAILED' ||
+      action.status !== 'FAILED' ||
+      job.targetId !== action.id ||
+      job.projectId !== action.projectId
+    )
+      return false;
+    const ticketId = action.deploymentTicketId ?? action.integrationContext?.ticketId;
+    if (!ticketId) return false;
+    const accepted = this.db
+      .select({ finishedAt: ticketAcceptances.finishedAt })
+      .from(tickets)
+      .innerJoin(
+        ticketAcceptances,
+        and(
+          eq(ticketAcceptances.ticketId, tickets.id),
+          eq(ticketAcceptances.resultId, tickets.currentResultId),
+          eq(ticketAcceptances.projectId, tickets.projectId),
+        ),
+      )
+      .where(
+        and(
+          eq(tickets.projectId, job.projectId),
+          eq(tickets.id, ticketId),
+          eq(tickets.status, 'DONE'),
+          eq(ticketAcceptances.status, 'COMPLETED'),
+        ),
+      )
+      .get();
+    return !!accepted?.finishedAt && accepted.finishedAt > job.updatedAt;
+  }
   private assertNoJobReference(workspaceId?: string, deploymentId?: string) {
     const deployment = deploymentId
       ? this.db.select().from(deployments).where(eq(deployments.id, deploymentId)).get()
@@ -265,6 +300,7 @@ export class ResourceCleanup {
           return false;
         const action =
           job.jobType === 'ACTION' ? actionRecords.find((a) => a.id === job.targetId) : null;
+        if (action && this.superseded(job, action)) return false;
         return (
           (workspaceId &&
             (job.workspaceId === workspaceId ||

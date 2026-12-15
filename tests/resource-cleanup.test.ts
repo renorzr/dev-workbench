@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import Fastify from 'fastify';
 import {
+  actions,
   projects,
   workspaces,
   deployments,
@@ -512,6 +513,54 @@ it('automatic collection runs through the idle scheduler, while an active read-o
       return source(f, entry.workspace.id).resourceStatus === 'CLEANED';
     });
     expect(f.w.cleanup.detail(f.project.id).queued).toBe(false);
+  } finally {
+    await f.close();
+  }
+});
+
+it('releases a failed deployment and workspace only when a later acceptance supersedes the action', async () => {
+  const f = await setup();
+  try {
+    const entry = await completed(f);
+    const old = await artifact(f, entry);
+    const previous = await artifact(f, entry, old.id);
+    const current = await artifact(f, entry, previous.id);
+    const db = f.store.db;
+    db.update(projects).set({ currentDeploymentId: current.id }).run();
+    for (const d of [previous, current])
+      db.update(deployments)
+        .set({ config: { artifactExecution: true } })
+        .where(eq(deployments.id, d.id))
+        .run();
+    f.w.tasks.onQueued = undefined;
+    const action = f.w.tasks.createAction(f.project.id, {
+      description: 'deploy ticket changes',
+      type: 'MAINTENANCE',
+      executionMode: 'WORKSPACE_WRITE',
+      workspaceId: entry.workspace.id,
+      deployAfterTicketId: entry.ticket.id,
+    });
+    const job = f.w.snapshot(f.project.id).jobs.find((j) => j.targetId === action.id)!;
+    db.update(actions).set({ status: 'FAILED' }).where(eq(actions.id, action.id)).run();
+    db.update(jobs).set({ status: 'FAILED', activeKey: null }).where(eq(jobs.id, job.id)).run();
+    db.update(deployments)
+      .set({ jobId: job.id, status: 'FAILED' })
+      .where(eq(deployments.id, old.id))
+      .run();
+    await collect(f);
+    expect(source(f, entry.workspace.id).cleanupReason).toContain('任务引用');
+    expect(f.w.deployments.get(old.id).artifactStatus).toBe('ACTIVE');
+    db.update(ticketAcceptances)
+      .set({ finishedAt: Date.now() + 1 })
+      .where(eq(ticketAcceptances.resultId, entry.result.id))
+      .run();
+    await collect(f);
+    expect(source(f, entry.workspace.id).resourceStatus).toBe('CLEANED');
+    expect(f.w.deployments.get(old.id).artifactStatus).toBe('CLEANED');
+    expect(f.w.deployments.get(previous.id).artifactStatus).toBe('ACTIVE');
+    expect(f.w.deployments.get(current.id).artifactStatus).toBe('ACTIVE');
+    expect(f.w.tasks.action(action.id).status).toBe('FAILED');
+    await expect(f.w.scheduler.resume(f.project.id, job.id)).rejects.toThrow('旧任务已失效');
   } finally {
     await f.close();
   }

@@ -1869,6 +1869,15 @@ export class Scheduler {
     automatic = false,
   ) {
     const job = this.tasks.job(jobId, projectId);
+    if (
+      job.jobType === 'ACTION' &&
+      job.status === 'FAILED' &&
+      this.cleanup.superseded(job, this.tasks.action(job.targetId))
+    )
+      throw new DomainError(
+        'SUPERSEDED_ACTION',
+        '此任务失败后 Ticket 已验收，旧任务已失效。如需重新部署，请创建新任务。',
+      );
     const question = this.pendingQuestion(job);
     if (question && !question.resolved)
       throw new DomainError('ANSWER_REQUIRED', '请先在 Ticket 中答复当前问题，再恢复任务');
