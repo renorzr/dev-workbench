@@ -667,6 +667,14 @@ export class Scheduler {
       let prompt = basePrompt;
       for (let round = 0; ; round++) {
         if (this.closing) throw new Error('工作台正在关闭，停止执行');
+        const batch = action?.reviewBatch ? this.tasks.action(action.id).reviewBatch : null;
+        const stage = batch?.step;
+        if (batch) {
+          const instructions = this.batches.instructions(batch);
+          prompt = stage
+            ? `你是集成 Developer，任务 ${job.id} (ACTION)。不得操作工作台数据库或调度，不创建子 Agent。\n${fileContext}\n${executionInstructions}\n${instructions}\n本次验证范围：NONE（仅此准备阶段，后续按原范围验证）。coverage.scope 填 NONE，如实记录准备工作，tests 不包含后续阶段的检查。`
+            : basePrompt + '\n' + instructions;
+        }
         started = true;
         const result = await this.agents.invoke({
           projectId: job.projectId,
@@ -674,7 +682,8 @@ export class Scheduler {
           runId: run.id,
           ticketId: job.jobType === 'TICKET' ? job.targetId : undefined,
           cwd: workspace.path,
-          threadId: run.threadId ?? undefined,
+          // Each integration phase has a new temporary attachment mount.
+          threadId: batch ? undefined : (run.threadId ?? undefined),
           tools: [questionTool],
           outputSchema: executionOutputSchema(!!testPolicy || !!ticketPolicy),
           prompt,
@@ -701,7 +710,7 @@ export class Scheduler {
           ? validateTicketReport(report, ticketPolicy.scope)
           : validateActionReport(
               report,
-              action?.testScope ?? null,
+              stage ? 'NONE' : (action?.testScope ?? null),
               action?.validationOnly ?? false,
             );
         if (
@@ -859,6 +868,44 @@ export class Scheduler {
             ],
           };
         }
+        if (batch && !waitingForUser) {
+          started = false;
+          let reason = '';
+          if (stage && report.outcome === 'COMPLETED') {
+            await this.batches.advance(job.targetId, workspace);
+            reason =
+              stage.kind === 'CONFLICT'
+                ? '冲突已解决，继续集成其余成果'
+                : '修复阶段完成，按原范围验证最终版本';
+          } else if (
+            !stage &&
+            report.outcome === 'FAILED' &&
+            report.tests.some((t) => t.result === 'FAILED') &&
+            (await this.batches.repair(
+              job.targetId,
+              workspace,
+              JSON.stringify({
+                summary: report.summary,
+                tests: report.tests.filter((t) => t.result === 'FAILED'),
+                diagnostics: report.diagnostics,
+              }),
+            ))
+          ) {
+            reason = '组合检查失败，尝试一次集成修复';
+          }
+          if (reason) {
+            run = this.continueDiagnosis(
+              job,
+              run,
+              workspace,
+              report,
+              await gitSnapshot(workspace.path),
+              round + 1,
+              reason,
+            );
+            continue;
+          }
+        }
         if (action?.reviewBatch && report.outcome === 'COMPLETED') {
           // Validation has ended. The deployment supervises its own processes.
           started = false;
@@ -869,7 +916,29 @@ export class Scheduler {
             .set({ report, updatedAt: Date.now() })
             .where(eq(runs.id, run.id))
             .run();
-          await this.batches.publish(job, run, workspace);
+          try {
+            await this.batches.publish(job, run, workspace);
+          } catch (error) {
+            if (
+              !(error instanceof DeploymentFailure) ||
+              error instanceof DeploymentInterrupted ||
+              !error.stopped ||
+              this.deployments.get(error.deploymentId).phase !== 'BUILDING' ||
+              this.tasks.job(job.id).status !== 'RUNNING' ||
+              !(await this.batches.repair(job.targetId, workspace, error.message))
+            )
+              throw error;
+            run = this.continueDiagnosis(
+              job,
+              run,
+              workspace,
+              { ...report, outcome: 'FAILED', summary: error.message },
+              await gitSnapshot(workspace.path),
+              round + 1,
+              '构建失败，尝试一次集成修复',
+            );
+            continue;
+          }
         }
         const deferDeployment =
           needsMain ||
@@ -1646,13 +1715,15 @@ export class Scheduler {
     report: ExecutionReport,
     snapshot: Awaited<ReturnType<typeof gitSnapshot>>,
     round: number,
+    batchReason?: string,
   ): Run {
     const reason =
-      report.outcome === 'BLOCKED'
+      batchReason ??
+      (report.outcome === 'BLOCKED'
         ? '没有待用户答复的问题，继续定位并修复技术故障。'
         : report.diagnostics.length
           ? '复核失败原因并继续检查尚未解决的问题。'
-          : '失败报告缺少诊断证据，继续定位具体原因。';
+          : '失败报告缺少诊断证据，继续定位具体原因。');
     const finished = requireValue(
       this.db.select().from(runs).where(eq(runs.id, previous.id)).get(),
       'Run',
@@ -1663,7 +1734,7 @@ export class Scheduler {
       jobId: job.id,
       ticketId: previous.ticketId,
       role: previous.role,
-      threadId: finished.threadId,
+      threadId: batchReason ? null : finished.threadId,
       workspaceId: workspace.id,
       planId: previous.planId,
       previousRunId: previous.id,

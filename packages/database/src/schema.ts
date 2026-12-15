@@ -160,6 +160,12 @@ export const actions = sqliteTable('actions', {
     inputs: Record<string, string>;
     manual: boolean;
     resolution?: { failedActionId: string; commit: string };
+    step?:
+      | { kind: 'CONFLICT'; ticketId: string; files: string[]; index: string }
+      | { kind: 'REGENERATE' }
+      | { kind: 'REPAIR'; failure: string };
+    repaired?: boolean;
+    resolvedFiles?: string[];
     base?: string;
     commit?: string;
     acceptedAt?: number;

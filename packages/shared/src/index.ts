@@ -365,7 +365,15 @@ export interface Plan extends PlanContent {
   createdAt: number;
   updatedAt: number;
 }
+export type BatchStep = 'CONFLICT' | 'REGENERATE' | 'REPAIR';
 export interface Action {
+  reviewBatch?: {
+    inputs: Record<string, string>;
+    step?: { kind: BatchStep };
+    resolvedFiles?: string[];
+    repaired?: boolean;
+    commit?: string;
+  } | null;
   integrationContext?: IntegrationPreparationContext | null;
   id: string;
   projectId: string;
@@ -510,6 +518,7 @@ export interface Snapshot {
 export interface DeploymentReview {
   batch?: { id: string; inputs: Record<string, string>; acceptedAt?: number } | null;
   latestBatch?: {
+    step?: BatchStep;
     id: string;
     status: string;
     error?: string | null;

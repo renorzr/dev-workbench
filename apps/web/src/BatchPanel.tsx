@@ -161,7 +161,13 @@ export function BatchPanel({
                 ? '已暂停'
                 : latest.status === 'BLOCKED'
                   ? '集成受阻'
-                  : '正在集成'}{' '}
+                  : latest.step === 'CONFLICT'
+                    ? 'Agent 正在解决合并冲突'
+                    : latest.step === 'REGENERATE'
+                      ? 'Agent 正在核对生成文件'
+                      : latest.step === 'REPAIR'
+                        ? 'Agent 正在修复集成问题'
+                        : '正在集成'}{' '}
           · {Object.keys(latest.inputs).length} 项 ·{' '}
           {latest.scope && regressionScopeLabels[latest.scope]}
           {latest.error && <p className="error-text">{latest.error}</p>}
@@ -214,7 +220,8 @@ export function BatchPanel({
         {project.reviewBatchSize
           ? '累计 ' + project.reviewBatchSize + ' 个新成果或开发队列空闲时自动集成。'
           : '当前逐个部署。'}
-        手动集成成功后锁定版本。勾选会带上依赖，取消上游会同时移除依赖它的项。
+        合并冲突由开发 Agent
+        在独立工作区处理。手动集成成功后锁定版本。勾选会带上依赖，取消上游会同时移除依赖它的项。
       </p>
       {!pending && !!items.length && (
         <RegressionScope value={scope} onChange={setScope} disabled={busy} />

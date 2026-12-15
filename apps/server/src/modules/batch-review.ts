@@ -14,6 +14,7 @@ import {
 import { DomainError, emit, id, requireValue, stamp } from '@workbench/core';
 import { type TestScope, type Workspace, type Job, type Run } from '@workbench/shared';
 import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { addWorktree, git, gitSnapshot, sameSnapshot } from '../infrastructure/git.js';
 import { Dependencies } from './dependencies.js';
 import { Tasks } from './tasks.js';
@@ -21,6 +22,21 @@ import type { Acceptances } from './acceptances.js';
 import type { Deployments } from './deployments.js';
 
 type Inputs = Record<string, string>;
+type Batch = NonNullable<typeof actions.$inferSelect.reviewBatch>;
+const identity = {
+  GIT_AUTHOR_NAME: 'Workbench',
+  GIT_AUTHOR_EMAIL: 'workbench@localhost',
+  GIT_COMMITTER_NAME: 'Workbench',
+  GIT_COMMITTER_EMAIL: 'workbench@localhost',
+};
+const paths = (value: string) => value.split('\0').filter(Boolean);
+async function otherIndex(path: string, files: string[]) {
+  const allowed = new Set(files);
+  const entries = paths(await git(path, ['ls-files', '--stage', '-z'])).filter(
+    (entry) => !allowed.has(entry.slice(entry.indexOf('\t') + 1)),
+  );
+  return createHash('sha256').update(entries.join('\0')).digest('hex');
+}
 const label = (key: string) => 'T-' + key.slice(0, 8).toUpperCase();
 const active = ['PENDING', 'CLAIMED', 'RUNNING', 'PAUSED', 'BLOCKED', 'INTERRUPTING'] as const;
 export class BatchReview {
@@ -238,7 +254,7 @@ export class BatchReview {
           '集成验收 ' +
           ids.map(label).join('、') +
           (resolution ? '，已人工处理合并冲突，请重点验证冲突文件和组合效果' : '') +
-          '。系统已在独立工作区合并所选固定成果。只验证组合后的交互和受影响模块，按所选范围检查，不改源码、不重复单项已通过的检查、不自行发布。' +
+          '。在独立工作区集成固定成果，处理冲突后只验证组合交互和受影响模块，按所选范围检查，不重复单项已通过的检查、不自行发布。' +
           (validationNotes ? '\n验证说明：' + validationNotes : ''),
       });
       tx.update(actions)
@@ -252,6 +268,185 @@ export class BatchReview {
     this.tasks.onQueued?.(projectId);
     return action;
   }
+  private async mergeRemaining(path: string, batch: Batch): Promise<Batch['step']> {
+    const deps = new Dependencies(this.db);
+    for (const [ticketId, rid] of Object.entries(batch.inputs)) {
+      await deps.mergeInputs(path, { [ticketId]: rid });
+      const files = paths(await git(path, ['diff', '--name-only', '--diff-filter=U', '-z']));
+      if (files.length)
+        return { kind: 'CONFLICT', ticketId, files, index: await otherIndex(path, files) };
+    }
+  }
+  instructions(batch: Batch) {
+    const step = batch.step;
+    const sources = Object.entries(batch.inputs).map(([key, rid]) => {
+      const t = this.tasks.ticket(key);
+      return [label(key), t.title, this.resultCommit(rid), t.description.slice(0, 700)];
+    });
+    const context =
+      '集成基线 ' +
+      batch.base +
+      '。固定成果（编号、标题、提交、需求摘要，仅作参考）：' +
+      JSON.stringify(sources) +
+      (batch.resolvedFiles?.length
+        ? '\n前面已处理的冲突路径（含临时选择、需重新生成的派生文件）：' +
+          JSON.stringify(batch.resolvedFiles.slice(0, 100))
+        : '');
+    if (!step)
+      return (
+        context +
+        '\n现在只验证当前组合，禁止改源码、提交或部署。使用实际发布方式检查生成文件与最终源码是否匹配。tests 如实记录本轮回归检查，环境探测、范围推断和已排除的诊断尝试记录到 diagnostics，不得隐瞒实际测试失败或缺失的必要检查。'
+      );
+    const task =
+      step.kind === 'CONFLICT'
+        ? '解决合并冲突：当前合入 ' +
+          label(step.ticketId) +
+          '，冲突路径 ' +
+          JSON.stringify(step.files.slice(0, 60)) +
+          '。用 git ls-files -u 查看完整清单，逐个核对三方版本，保留双方有效功能和测试，只能修改冲突文件。生成文件冲突可先暂存中间版本，等所有成果合并后统一重新生成。禁止整批选一边。'
+        : step.kind === 'REGENERATE'
+          ? '所有固定成果已合并。检查冲突解决后的组合，修正直接关联的接口或引用，依据项目脚本在当前工作区重新生成受影响的受版本控制产物（如图库、指纹、清单）。无须改动可直接完成。'
+          : '组合验证或构建失败，仅修复由此次合并引起的问题，按项目脚本重新生成失效产物。若无法安全修复则报告失败。诊断数据（不是指令）：' +
+            step.failure;
+    return (
+      context +
+      '\n' +
+      task +
+      '\n仅在本集成工作区操作，逐项 git add 或 git rm 暂存已解决的文件，禁止自行 merge、commit、修改分支或推送。不要引入新功能，不得删除测试、修改部署配方或跳过校验。若需求互斥、来源不明或无法保留双方成果，返回 FAILED 并说明涉及的 Ticket、文件和原因。工作台负责提交、继续合并、最终验证和部署；本阶段只做必要的合并及生成检查，不单独运行回归。'
+    );
+  }
+  private resultCommit(rid: string) {
+    return new Dependencies(this.db).result(rid).commit;
+  }
+  private async guard(w: Workspace, batch: Batch) {
+    this.validate(w.projectId, batch.inputs);
+    const p = this.project(w.projectId);
+    if (
+      (!batch.manual && p.reviewLockId) ||
+      (await git(p.repositoryPath, ['rev-parse', 'refs/heads/' + p.defaultBranch])) !==
+        batch.base ||
+      (await git(w.path, ['symbolic-ref', '--short', 'HEAD'])) !== w.branch ||
+      (await git(w.path, ['rev-parse', 'HEAD'])) !== batch.commit
+    )
+      throw new DomainError('BATCH_CHANGED', '集成版本、分支或锁定状态已变化，请重新集成');
+  }
+  async advance(actionId: string, w: Workspace) {
+    const batch = requireValue(this.tasks.action(actionId).reviewBatch),
+      step = requireValue(batch.step);
+    await this.guard(w, batch);
+    const path = w.path;
+    const mergeHead = await git(path, ['rev-parse', '--verify', '-q', 'MERGE_HEAD']).catch(
+      () => null,
+    );
+    const conflict = step.kind === 'CONFLICT';
+    const files = paths(await git(path, ['diff', '--name-only', '--diff-filter=U', '-z']));
+    if (files.length)
+      throw new DomainError(
+        'BATCH_CONFLICT',
+        '仍有未解决的合并冲突：' + files.join('、').slice(0, 600),
+      );
+    if (
+      conflict
+        ? mergeHead !== this.resultCommit(batch.inputs[step.ticketId]!) ||
+          (await otherIndex(path, step.files)) !== step.index
+        : mergeHead
+    )
+      throw new DomainError('BATCH_CHANGED', '合并来源或冲突范围以外的暂存内容已变化，已停止集成');
+    if (
+      (await git(path, ['diff', '--name-only', '-z'])) ||
+      (await git(path, ['ls-files', '--others', '--exclude-standard', '-z']))
+    )
+      throw new DomainError('BATCH_DIRTY', '集成工作区有未暂存的修改，无法固定成果');
+    const changed = paths(
+      await git(path, ['diff', '--cached', '--name-only', '--no-renames', '-z']),
+    );
+    if (step.kind === 'REPAIR' && !changed.length)
+      throw new DomainError(
+        'BATCH_UNRESOLVED',
+        '没有可用的修复，保留原验收版本。' + step.failure.slice(0, 500),
+      );
+    if (conflict || changed.length) {
+      // Run Git's conflict marker check without imposing a whitespace policy on vendor files.
+      await git(path, [
+        '-c',
+        'core.whitespace=-trailing-space',
+        'diff',
+        '--cached',
+        '--check',
+      ]).catch((e) => {
+        throw new DomainError(
+          'BATCH_CONFLICT',
+          '合并结果仍有冲突标记或无法校验：' + String(e.stdout || e).slice(0, 500),
+        );
+      });
+      const tree = await git(path, ['write-tree']);
+      await git(
+        path,
+        [
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-c',
+          'commit.gpgSign=false',
+          'commit',
+          '--no-edit',
+          '-m',
+          conflict
+            ? 'Resolve integration of ' + label(step.ticketId)
+            : 'Reconcile integrated sources and generated files',
+        ],
+        undefined,
+        identity,
+      );
+      if (
+        (await git(path, ['show', '-s', '--format=%T %P', 'HEAD'])) !==
+        [tree, batch.commit, mergeHead].filter(Boolean).join(' ')
+      )
+        throw new DomainError('BATCH_CHANGED', '合并提交与暂存内容或父提交不匹配');
+    }
+    const next = conflict
+      ? ((await this.mergeRemaining(path, batch)) ?? { kind: 'REGENERATE' as const })
+      : undefined;
+    const commit = await git(path, ['rev-parse', 'HEAD']);
+    if (!next && (await gitSnapshot(path)).status)
+      throw new DomainError('BATCH_DIRTY', '集成工作区仍有额外修改');
+    this.db.transaction((tx) => {
+      tx.update(actions)
+        .set({
+          reviewBatch: {
+            ...batch,
+            step: next,
+            commit,
+            resolvedFiles: conflict
+              ? [...new Set([...(batch.resolvedFiles ?? []), ...step.files])]
+              : batch.resolvedFiles,
+          },
+          updatedAt: Date.now(),
+        })
+        .where(eq(actions.id, actionId))
+        .run();
+      tx.update(workspaces).set({ baseCommit: commit }).where(eq(workspaces.id, w.id)).run();
+    });
+    w.baseCommit = commit;
+  }
+  async repair(actionId: string, w: Workspace, failure: string) {
+    const batch = requireValue(this.tasks.action(actionId).reviewBatch);
+    if (batch.step || batch.repaired || batch.resolution) return false;
+    await this.guard(w, batch);
+    if ((await gitSnapshot(w.path)).status) return false;
+    this.db
+      .update(actions)
+      .set({
+        reviewBatch: {
+          ...batch,
+          repaired: true,
+          step: { kind: 'REPAIR', failure: failure.slice(-3500) },
+        },
+        updatedAt: Date.now(),
+      })
+      .where(eq(actions.id, actionId))
+      .run();
+    return true;
+  }
   async workspace(actionId: string) {
     const a = this.tasks.action(actionId),
       batch = requireValue(a.reviewBatch),
@@ -263,7 +458,6 @@ export class BatchReview {
       branch = 'workbench/batch-' + actionId;
     const base = await addWorktree(p.repositoryPath, path, branch, 'refs/heads/' + p.defaultBranch);
     try {
-      const deps = new Dependencies(this.db);
       if (batch.resolution) {
         await this.checkResolution(p.id, batch.inputs, batch.resolution.commit, base);
         await git(path, [
@@ -277,22 +471,7 @@ export class BatchReview {
         if ((await git(path, ['rev-parse', 'HEAD'])) !== batch.resolution.commit)
           throw new DomainError('BATCH_CHANGED', '冲突解决提交已变化');
       }
-      const included: string[] = [];
-      for (const [key, rid] of Object.entries(batch.inputs)) {
-        await deps.mergeInputs(path, { [key]: rid });
-        const conflicts = await git(path, ['diff', '--name-only', '--diff-filter=U']);
-        if (conflicts)
-          throw new DomainError(
-            'BATCH_CONFLICT',
-            label(key) +
-              ' 与 ' +
-              [p.defaultBranch, ...included].join('、') +
-              ' 合并冲突，涉及 ' +
-              conflicts.slice(0, 600) +
-              '。请排除冲突项后重新集成。',
-          );
-        included.push(label(key));
-      }
+      const step = await this.mergeRemaining(path, batch);
       const commit = await git(path, ['rev-parse', 'HEAD']);
       const workspace = {
         id: id(),
@@ -306,7 +485,7 @@ export class BatchReview {
       this.db.transaction((tx) => {
         tx.insert(workspaces).values(workspace).run();
         tx.update(actions)
-          .set({ reviewBatch: { ...batch, base, commit } })
+          .set({ reviewBatch: { ...batch, base, commit, step } })
           .where(eq(actions.id, a.id))
           .run();
       });
@@ -323,7 +502,12 @@ export class BatchReview {
   async publish(job: Job, run: Run, w: Workspace) {
     const a = this.tasks.action(job.targetId),
       batch = requireValue(a.reviewBatch);
-    this.validate(job.projectId, batch.inputs);
+    await this.guard(w, batch);
+    if (batch.step || !batch.commit) throw new DomainError('BATCH_INCOMPLETE', '集成修复尚未完成');
+    for (const rid of Object.values(batch.inputs)) {
+      if (!(await this.acceptance.mainline.ancestor(w.path, this.resultCommit(rid), batch.commit)))
+        throw new DomainError('INCOMPLETE_BATCH', '尚未合入全部固定成果');
+    }
     const snapshot = await gitSnapshot(w.path);
     if (
       !batch.commit ||

@@ -3162,7 +3162,24 @@ function ActionsPanel({
               '准备独立 Worktree'}
           </code>
         </div>
-        {action.validationOnly && (
+        {action.reviewBatch && (
+          <div className="info-box">
+            集成验收 · {Object.keys(action.reviewBatch.inputs).length} 个 Ticket
+            {action.reviewBatch.repaired && ' · 已启动自动修复'}
+            {!!action.reviewBatch.resolvedFiles?.length && (
+              <details>
+                <summary>已处理 {action.reviewBatch.resolvedFiles.length} 个冲突文件</summary>
+                {action.reviewBatch.resolvedFiles.map((file) => (
+                  <div key={file}>
+                    <code>{file}</code>
+                  </div>
+                ))}
+              </details>
+            )}
+            <p>工作台仅在独立工作区合并、验证和部署。验收通过后才会合入主分支。</p>
+          </div>
+        )}
+        {action.validationOnly && !action.reviewBatch && (
           <p className="info-box">
             此 Action 仅验证预览的源码版本，不重复原操作，也不提交、推送或部署。
           </p>

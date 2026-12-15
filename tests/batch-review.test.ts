@@ -193,3 +193,164 @@ it('rejects missing dependencies and stale main, reports conflicts without overw
     await site.close();
   }
 }, 45000);
+
+it('resolves consecutive conflicts in the private batch before one regeneration and scoped validation', async () => {
+  const phases: string[] = [];
+  const f = await fixture(async (o) => {
+    if (o.role !== 'DEVELOPER') return;
+    const file = join(o.cwd, 'README.md');
+    if (o.cwd.includes('/batch-')) expect(o.threadId).toBeUndefined();
+    if (o.prompt.includes('解决合并冲突：')) {
+      expect(o.prompt).toContain('README.md');
+      expect(o.prompt).not.toContain('不得修改业务源码');
+      expect(await git(o.cwd, ['ls-files', '-u'])).toContain('README.md');
+      const ours = await git(o.cwd, ['show', ':2:README.md']);
+      const theirs = await git(o.cwd, ['show', ':3:README.md']);
+      await writeFile(file, ours + '\n' + theirs + '\n');
+      await git(o.cwd, ['add', 'README.md']);
+      phases.push('resolve');
+    } else if (o.prompt.includes('所有固定成果已合并')) {
+      expect(o.prompt).toContain('README.md');
+      phases.push('generate');
+      await writeFile(join(o.cwd, 'gallery'), await readFile(file));
+      await git(o.cwd, ['add', 'gallery']);
+    } else if (o.prompt.includes('验证补测：仅运行检查')) {
+      phases.push('validate');
+      expect(o.prompt).toContain('本次验证范围：MINIMAL');
+      expect(await readFile(join(o.cwd, 'gallery'), 'utf8')).toBe('edition1\nedition2\nedition3\n');
+    } else await writeFile(file, o.prompt.match(/edition[123]/)![0] + '\n');
+  });
+  const site = await reviewSite(f.repositoryPath, f.root);
+  try {
+    const p = f.project.id;
+    f.store.db.update(projects).set({ deploymentMode: 'AUTO' }).run();
+    const base = await git(f.repositoryPath, ['rev-parse', 'HEAD']);
+    const ts = [1, 2, 3].map((i) =>
+      f.w.tasks.createTicket(p, {
+        title: 'edition' + i,
+        description: 'edition' + i,
+        testScope: 'MINIMAL',
+        executionAuthorization: 'AUTHORIZED',
+      }),
+    );
+    const latest = () =>
+      f.store.db
+        .select()
+        .from(actions)
+        .all()
+        .find((a) => a.reviewBatch);
+    await until(() => ['FAILED', 'COMPLETED'].includes(latest()?.status ?? ''), 30000);
+    expect(f.w.snapshot(p).jobs.find((j) => j.targetId === latest()?.id)?.error).toBeFalsy();
+    expect(phases).toEqual(['resolve', 'resolve', 'generate', 'validate']);
+    expect(latest()?.reviewBatch?.resolvedFiles).toEqual(['README.md']);
+    expect(await readFile(site.builds, 'utf8')).toBe('1');
+    expect(await git(f.repositoryPath, ['rev-parse', 'HEAD'])).toBe(base);
+    for (const t of ts) expect(f.w.tasks.ticket(t.id).status).toBe('REVIEW');
+    await f.w.scheduler.batches.accept(p, f.w.projects.get(p).currentDeploymentId!);
+    expect(await readFile(join(f.repositoryPath, 'gallery'), 'utf8')).toBe(
+      'edition1\nedition2\nedition3\n',
+    );
+    for (const t of ts) expect(f.w.tasks.ticket(t.id).status).toBe('DONE');
+  } finally {
+    await f.close();
+    await site.close();
+  }
+}, 45000);
+
+it('repairs an obsolete generated asset once after a failed build and revalidates the new commit', async () => {
+  const phases: string[] = [];
+  const f = await fixture(async (o) => {
+    if (o.role !== 'DEVELOPER') return;
+    if (o.prompt.includes('组合验证或构建失败')) {
+      phases.push('repair');
+      expect(o.prompt).toContain('gallery mismatch');
+      await writeFile(join(o.cwd, 'gallery'), 'refreshed');
+      await git(o.cwd, ['add', 'gallery']);
+    } else if (o.prompt.includes('验证补测：仅运行检查')) phases.push('check');
+  });
+  const site = await reviewSite(f.repositoryPath, f.root);
+  try {
+    const p = f.project.id;
+    const script = join(f.repositoryPath, '.workbench/local.mjs');
+    await writeFile(
+      script,
+      (await readFile(script, 'utf8')).replace(
+        "if(phase==='build'){",
+        "if(phase==='build'){if(!await access('gallery').then(()=>true,()=>false))throw Error('gallery mismatch');",
+      ),
+    );
+    await git(f.repositoryPath, ['commit', '-am', 'Require gallery']);
+    f.store.db.update(projects).set({ deploymentMode: 'AUTO' }).run();
+    for (const title of ['one', 'two'])
+      f.w.tasks.createTicket(p, {
+        title,
+        description: title,
+        executionAuthorization: 'AUTHORIZED',
+      });
+    const latest = () =>
+      f.store.db
+        .select()
+        .from(actions)
+        .all()
+        .find((a) => a.reviewBatch);
+    await until(() => ['FAILED', 'COMPLETED'].includes(latest()?.status ?? ''), 30000);
+    expect(f.w.snapshot(p).jobs.find((j) => j.targetId === latest()?.id)?.error).toBeFalsy();
+    expect(phases).toEqual(['check', 'repair', 'check']);
+    const attempts = f.store.db.select().from(deployments).all();
+    expect(attempts.map((d) => d.status)).toEqual(['FAILED', 'READY']);
+    expect(attempts[1]?.resultId).not.toBe(attempts[0]?.resultId);
+    expect(await git(f.repositoryPath, ['show', latest()!.reviewBatch!.commit + ':gallery'])).toBe(
+      'refreshed',
+    );
+  } finally {
+    await f.close();
+    await site.close();
+  }
+}, 45000);
+
+it.each(['markers', 'unrelated'])(
+  'does not publish an unsafe conflict resolution (%s)',
+  async (mode) => {
+    const f = await fixture(async (o) => {
+      if (o.role !== 'DEVELOPER') return;
+      if (o.prompt.includes('解决合并冲突：')) {
+        if (mode === 'unrelated') {
+          await writeFile(join(o.cwd, 'README.md'), 'both\n');
+          await writeFile(join(o.cwd, 'extra'), 'unrelated');
+          await git(o.cwd, ['add', 'extra']);
+        }
+        await git(o.cwd, ['add', 'README.md']);
+      } else if (!o.prompt.includes('验证补测：仅运行检查')) {
+        await writeFile(join(o.cwd, 'README.md'), o.prompt.includes('change-a') ? 'a\n' : 'b\n');
+      }
+    });
+    const site = await reviewSite(f.repositoryPath, f.root);
+    try {
+      const p = f.project.id;
+      f.store.db.update(projects).set({ deploymentMode: 'AUTO' }).run();
+      const base = await git(f.repositoryPath, ['rev-parse', 'HEAD']);
+      for (const title of ['change-a', 'change-b'])
+        f.w.tasks.createTicket(p, {
+          title,
+          description: title,
+          executionAuthorization: 'AUTHORIZED',
+        });
+      const latest = () =>
+        f.store.db
+          .select()
+          .from(actions)
+          .all()
+          .find((a) => a.reviewBatch);
+      await until(() => ['FAILED', 'COMPLETED'].includes(latest()?.status ?? ''), 25000);
+      expect(f.w.snapshot(p).jobs.find((j) => j.targetId === latest()?.id)?.error).toContain(
+        mode === 'markers' ? '冲突标记' : '冲突范围',
+      );
+      expect(f.store.db.select().from(deployments).all()).toHaveLength(0);
+      expect(await git(f.repositoryPath, ['rev-parse', 'HEAD'])).toBe(base);
+    } finally {
+      await f.close();
+      await site.close();
+    }
+  },
+  35000,
+);

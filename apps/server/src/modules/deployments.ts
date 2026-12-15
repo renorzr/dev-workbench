@@ -726,6 +726,8 @@ export class Deployments {
       if (!artifactId) {
         await this.command(d, config, 'BUILDING', config.build, workspace.path);
         const snapshot = await gitSnapshot(workspace.path);
+        if (d.batchActionId && !sameSnapshot(d.snapshot, snapshot))
+          throw new Error('构建改变了集成源码，已停止发布');
         this.update(d.id, { sourceHash: hash(snapshot), snapshot });
       }
       d = this.get(d.id);

@@ -93,6 +93,7 @@ export function deploymentReview(db: Db, projectId: string): DeploymentReview {
           id: latest.id,
           status: latest.status,
           inputs: latest.batch.inputs,
+          step: latest.batch.step?.kind,
           scope: latest.scope,
           error: latest.error,
         }
