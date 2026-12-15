@@ -168,7 +168,8 @@ it('rejects missing dependencies and stale main, reports conflicts without overw
       '-m',
       'Resolve the two edits using the first text',
     ]);
-    const fixed = await service.retryResolved(p, conflict.id, resolved);
+    const fixed = await service.retryResolved(p, conflict.id, resolved, 'Verify combined changes');
+    expect(fixed.description).toContain('Verify combined changes');
     await until(() => f.w.tasks.action(fixed.id).status === 'COMPLETED', 15000);
     const fixedProject = f.w.projects.get(p);
     expect(f.w.tasks.action(fixed.id).reviewBatch?.commit).toBe(resolved);

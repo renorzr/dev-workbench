@@ -180,7 +180,12 @@ export class BatchReview {
         '冲突解决提交必须以最新主分支为第一父提交，并且只包含本批次的全部固定成果',
       );
   }
-  async retryResolved(projectId: string, failedActionId: string, commit: string) {
+  async retryResolved(
+    projectId: string,
+    failedActionId: string,
+    commit: string,
+    validationNotes = '',
+  ) {
     const failed = this.tasks.action(failedActionId);
     if (
       failed.projectId !== projectId ||
@@ -205,6 +210,7 @@ export class BatchReview {
       failed.testScope === 'FULL' ? 'FULL' : 'TARGETED',
       true,
       { failedActionId, commit },
+      validationNotes,
     );
   }
   request(
@@ -213,6 +219,7 @@ export class BatchReview {
     scope: TestScope,
     manual = true,
     resolution?: { failedActionId: string; commit: string },
+    validationNotes = '',
   ) {
     const p = this.project(projectId);
     if (p.status !== 'ACTIVE' || p.deploymentMode === 'NONE')
@@ -231,7 +238,8 @@ export class BatchReview {
           '集成验收 ' +
           ids.map(label).join('、') +
           (resolution ? '，已人工处理合并冲突，请重点验证冲突文件和组合效果' : '') +
-          '。系统已在独立工作区合并所选固定成果。只验证组合后的交互和受影响模块，按所选范围检查，不改源码、不重复单项已通过的检查、不自行发布。',
+          '。系统已在独立工作区合并所选固定成果。只验证组合后的交互和受影响模块，按所选范围检查，不改源码、不重复单项已通过的检查、不自行发布。' +
+          (validationNotes ? '\n验证说明：' + validationNotes : ''),
       });
       tx.update(actions)
         .set({ reviewBatch: { inputs, manual, resolution }, validationOnly: true })
