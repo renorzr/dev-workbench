@@ -150,3 +150,29 @@ test('rejects a stale full-validation preview, refreshes changed-version disclos
     fullPage: true,
   });
 });
+
+test('copies the Action number from detail, list and queue without navigating', async ({
+  page,
+}) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const f = await setup(page, 'Copy Action number');
+  const id = await submit(page, f.form);
+  const number = 'A-' + id.slice(0, 8).toUpperCase();
+  const copy = async () => {
+    const url = page.url();
+    await page.evaluate(() => navigator.clipboard.writeText(''));
+    const button = page.getByRole('button', { name: '复制 ' + number, exact: true });
+    await button.click();
+    await expect(button).toHaveAttribute('data-state', 'copied');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(number);
+    expect(page.url()).toBe(url);
+  };
+  await copy();
+  await page.locator('.back-button').click();
+  await expect(page.locator('.action-row')).toBeVisible();
+  await copy();
+  await page.locator('.action-row .ticket-open-hit-area').click();
+  await page.waitForURL(`**/actions/${id}`);
+  await page.goto(`/projects/${f.project.id}/queue`);
+  await copy();
+});

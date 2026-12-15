@@ -1,4 +1,4 @@
-import { TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
+import { ActionNumber, TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
 import { RegressionScope } from './RegressionScope';
 import {
   lazy,
@@ -1237,15 +1237,13 @@ function Chat({
                     snapshot.actions
                       .filter((action) => m.content.includes(action.id))
                       .map((action) => (
-                        <button
-                          className="button"
-                          key={action.id}
-                          onClick={() => openAction(action.id)}
-                        >
-                          <Zap size={14} />
-                          查看维护 Action · {short(action.id)} ·{' '}
-                          {labels[action.status] ?? action.status}
-                        </button>
+                        <div className="action-chat-link" key={action.id}>
+                          <button className="button" onClick={() => openAction(action.id)}>
+                            <Zap size={14} />
+                            查看维护 Action · {labels[action.status] ?? action.status}
+                          </button>
+                          <ActionNumber id={action.id} />
+                        </div>
                       ))}
                   {m.status === 'FAILED' && <span className="error-text">本次回复未成功完成</span>}
                 </div>
@@ -1488,7 +1486,7 @@ function ContextPanel({
               {current.jobType === 'TICKET' ? (
                 <TicketNumber id={current.targetId} />
               ) : (
-                <code>A-{short(current.targetId)}</code>
+                <ActionNumber id={current.targetId} />
               )}
               <Badge status={current.status} />
             </div>
@@ -2994,10 +2992,14 @@ function ActionsPanel({
       <section className="full-panel">
         <button className="back-button" onClick={() => navigate()}>
           Actions <ChevronRight size={13} />
-          <code>A-{short(action.id)}</code>
         </button>
         <div className="detail-heading">
-          <h2>维护 Action</h2>
+          <h2>
+            维护 Action{' '}
+            <span className="issue-number">
+              <ActionNumber id={action.id} />
+            </span>
+          </h2>
           <Badge status={action.status} />
         </div>
         <RenderMarkdown text={action.description} />
@@ -3078,21 +3080,27 @@ function ActionsPanel({
       {snapshot.actions.length ? (
         <div className="action-list">
           {snapshot.actions.map((a) => (
-            <button key={a.id} className="action-row" onClick={() => navigate(a.id)}>
+            <div key={a.id} className="action-row ticket-clickable">
               <div className="role-icon">
                 <Zap size={18} />
               </div>
               <div>
                 <strong>{a.description}</strong>
                 <small>
-                  <code>A-{short(a.id)}</code>
+                  <ActionNumber id={a.id} />
                   <span>{a.executionMode}</span>
                   <span>{time(a.createdAt)}</span>
                 </small>
               </div>
               <Badge status={a.status} />
               <ChevronRight size={15} />
-            </button>
+              <button
+                type="button"
+                className="ticket-open-hit-area"
+                aria-label={`打开 A-${short(a.id)} ${a.description}`}
+                onClick={() => navigate(a.id)}
+              />
+            </div>
           ))}
         </div>
       ) : (
@@ -3178,7 +3186,7 @@ function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execut
                     {job.jobType === 'TICKET' ? (
                       <TicketNumber id={job.targetId} />
                     ) : (
-                      <code>A-{short(job.targetId)}</code>
+                      <ActionNumber id={job.targetId} />
                     )}
                   </div>
                   {job.status === 'PENDING' && (

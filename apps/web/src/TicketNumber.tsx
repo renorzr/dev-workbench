@@ -4,7 +4,10 @@ import { Check, Copy } from 'lucide-react';
 export const ticketNumber = (id: string) => `T-${id.slice(0, 8).toUpperCase()}`;
 
 export function TicketNumberCopy({ id }: { id: string }) {
-  const number = ticketNumber(id);
+  return <NumberCopy number={ticketNumber(id)} />;
+}
+
+function NumberCopy({ number }: { number: string }) {
   const [state, setState] = useState<'idle' | 'copied' | 'error'>('idle');
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -49,6 +52,16 @@ export function TicketNumber({ id }: { id: string }) {
     <span className="ticket-number">
       <code>{ticketNumber(id)}</code>
       <TicketNumberCopy id={id} />
+    </span>
+  );
+}
+
+export function ActionNumber({ id, href }: { id: string; href?: string }) {
+  const number = `A-${id.slice(0, 8).toUpperCase()}`;
+  return (
+    <span className="ticket-number">
+      {href ? <a href={href}>{number}</a> : <code>{number}</code>}
+      <NumberCopy key={number} number={number} />
     </span>
   );
 }

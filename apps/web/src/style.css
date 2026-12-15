@@ -1544,8 +1544,11 @@ select option {
   color: #7e92a3;
   margin-bottom: 24px;
 }
-.back-button code {
-  color: #9caebc;
+.action-chat-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .detail-heading {
   display: flex;
@@ -2095,6 +2098,8 @@ details[open] > summary {
 }
 .action-row small {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 15px;
   font-size: 0.63rem;
   color: #7792a3;

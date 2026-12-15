@@ -1,3 +1,4 @@
+import { ActionNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import type { Project, DeploymentReview, TestScope } from '@workbench/shared';
@@ -133,9 +134,7 @@ export function SwitchTicketDeployment({
       {destination && (candidate.mode !== 'CURRENT' || pending) && (
         <p role="status">
           切换任务：
-          <a href={`/projects/${projectId}/actions/${destination}`}>
-            A-{destination.slice(0, 8).toUpperCase()}
-          </a>
+          <ActionNumber id={destination} href={`/projects/${projectId}/actions/${destination}`} />
           {!compact && '。发布完成后生效。'}
         </p>
       )}
