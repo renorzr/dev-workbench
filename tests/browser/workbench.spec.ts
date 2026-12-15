@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Locator } from '@playwright/test';
 import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -204,6 +204,30 @@ test('mobile layout keeps navigation and chat usable without horizontal overflow
   await page.screenshot({ path: 'artifacts/browser/ticket-discussion-mobile.png', fullPage: true });
 });
 
+async function checkDraftScope(card: Locator) {
+  const select = card.getByLabel('回归范围', { exact: true });
+  await expect(select).toHaveValue('TARGETED');
+  for (const [value, label] of [
+    ['NONE', '不回归'],
+    ['MINIMAL', '最小回归'],
+    ['FULL', '全量回归'],
+    ['TARGETED', '影响范围回归'],
+  ] as const) {
+    await select.selectOption(value);
+    await expect(select.locator('option:checked')).toHaveText(label);
+    const space = await select.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return (
+        el.clientHeight -
+        parseFloat(style.paddingTop) -
+        parseFloat(style.paddingBottom) -
+        parseFloat(style.fontSize)
+      );
+    });
+    expect(space, 'Selected text must fit inside the closed dropdown').toBeGreaterThanOrEqual(0);
+  }
+}
+
 for (const authorized of [false, true])
   test(`chat Ticket draft requires a click (${authorized ? 'create and authorize' : 'create only'})`, async ({
     page,
@@ -217,6 +241,7 @@ for (const authorized of [false, true])
       .fill(`请整理一个 Ticket 草稿，供${authorized ? '授权创建' : '普通创建'}验证。`);
     await page.getByRole('button', { name: '发送消息' }).click();
     const card = page.locator('.ticket-draft-card').last();
+    await checkDraftScope(card);
     await expect(card.getByRole('button', { name: '创建 Ticket', exact: true })).toBeEnabled();
     await expect(
       card.getByRole('button', { name: '创建 Ticket 并授权开发', exact: true }),
@@ -1010,6 +1035,7 @@ for (const authorized of [false, true])
       .fill('BROWSER_BATCH: 拆分成接口、界面和验证三个 Ticket。');
     await page.getByRole('button', { name: '发送消息', exact: true }).click();
     const card = page.getByRole('region', { name: 'Ticket 草稿组' });
+    await checkDraftScope(card);
     await expect(card.getByRole('button', { name: '创建全部 Ticket', exact: true })).toBeEnabled();
     await expect(card).toContainText('依赖：Batch API、Batch UI');
     expect(

@@ -2452,7 +2452,7 @@ label:not(.checkbox-label):not(.priority-select) {
 }
 input:not([type='checkbox']),
 textarea,
-select:not(.project-switch select):not(.conversation-controls select):not(.priority-select select) {
+select:not(.project-switch select, .conversation-controls select, .priority-select select) {
   border: 1px solid #3a4b56;
   border-radius: 5px;
   background: #111920;
