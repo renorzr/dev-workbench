@@ -1,4 +1,5 @@
 import { ActionNumber, TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
+import { BatchPanel } from './BatchPanel';
 import { RegressionScope } from './RegressionScope';
 import {
   lazy,
@@ -1636,6 +1637,50 @@ function ContextPanel({
   );
 }
 
+function BatchButton({
+  snapshot,
+  review,
+  execute,
+}: {
+  snapshot: Snapshot;
+  review: DeploymentReview | null;
+  execute: Execute;
+}) {
+  const [open, setOpen] = useState(false);
+  if (snapshot.project.deploymentMode === 'NONE') return null;
+  const count = snapshot.tickets.filter(
+    (t) => t.purpose === 'DEVELOPMENT' && t.status === 'REVIEW' && t.currentResultId,
+  ).length;
+  const status = review?.latestBatch?.status;
+  const info =
+    status === 'FAILED'
+      ? ' · 失败'
+      : status && ['PENDING', 'RUNNING', 'CLAIMED'].includes(status)
+        ? ' · 进行中'
+        : review?.locked
+          ? ' · 已锁定'
+          : '';
+  return (
+    <>
+      <button className="button" onClick={() => setOpen(true)}>
+        <Layers3 size={15} />
+        集成验收 · {count}
+        {info}
+      </button>
+      {open && (
+        <Modal title="集成验收" close={() => setOpen(false)}>
+          <BatchPanel
+            snapshot={snapshot}
+            review={review}
+            updated={() => execute(async () => {}, '')}
+            close={() => setOpen(false)}
+          />
+        </Modal>
+      )}
+    </>
+  );
+}
+
 function TicketsPanel({
   snapshot,
   selectedId,
@@ -1679,10 +1724,18 @@ function TicketsPanel({
           </h2>
           <p>从想法、方案，到可验收的代码。</p>
         </div>
-        <button className="button primary" onClick={create}>
-          <Plus size={16} />
-          新建 Ticket
-        </button>
+        <div className="batch-buttons">
+          <BatchButton
+            key={snapshot.project.id}
+            snapshot={snapshot}
+            review={deploymentReview}
+            execute={execute}
+          />
+          <button className="button primary" onClick={create}>
+            <Plus size={16} />
+            新建 Ticket
+          </button>
+        </div>
       </div>
       <div className="list-toolbar">
         <div className="filter-tabs">
@@ -2354,7 +2407,16 @@ function TicketDetail({
             onReady={setDeploymentReady}
             workspaceActive={!workspace?.resourceStatus || workspace.resourceStatus === 'ACTIVE'}
           />
+          {ticket.status === 'REVIEW' && (
+            <BatchButton
+              key={ticket.id}
+              snapshot={snapshot}
+              review={deploymentReview}
+              execute={execute}
+            />
+          )}
           <TicketAcceptance
+            batchMember={!!deploymentReview?.batch?.inputs[ticket.id] && ticket.status === 'REVIEW'}
             ticket={ticket}
             project={snapshot.project}
             ready={deploymentReady && !dependencyStale}
@@ -3463,6 +3525,7 @@ function Settings({ snapshot, execute }: { snapshot: Snapshot; execute: Execute 
     [sandbox, setSandbox] = useState(snapshot.runtime.sandboxMode),
     [name, setName] = useState(snapshot.project.name),
     [description, setDescription] = useState(snapshot.project.description),
+    [reviewBatchSize, setReviewBatchSize] = useState(snapshot.project.reviewBatchSize ?? 3),
     [deploymentMode, setDeploymentMode] = useState(snapshot.project.deploymentMode),
     [deploymentConfigPath, setDeploymentConfigPath] = useState(
       snapshot.project.deploymentConfigPath,
@@ -3511,6 +3574,7 @@ function Settings({ snapshot, execute }: { snapshot: Snapshot; execute: Execute 
             () =>
               api(`/api/projects/${snapshot.project.id}`, 'PATCH', {
                 deploymentMode,
+                reviewBatchSize,
                 deploymentConfigPath,
               }),
             '本地部署设置已保存',
@@ -3525,6 +3589,20 @@ function Settings({ snapshot, execute }: { snapshot: Snapshot; execute: Execute 
             <option value="NONE">无需运行环境（文档或库项目）</option>
           </select>
         </label>
+        {deploymentMode === 'AUTO' && (
+          <label>
+            自动集成数量
+            <input
+              type="number"
+              min={0}
+              max={100}
+              required
+              value={reviewBatchSize}
+              onChange={(e) => setReviewBatchSize(Number(e.target.value))}
+            />
+            <small>累计指定数量的新成果就集成，开发队列空闲时补齐。设为 0 恢复逐个部署。</small>
+          </label>
+        )}
         <label>
           部署配置路径
           <input

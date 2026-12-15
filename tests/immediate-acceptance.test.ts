@@ -65,7 +65,7 @@ it('accepts the explicitly verified deployment after the shared site changes and
   try {
     f.store.db
       .update(projects)
-      .set({ deploymentMode: 'AUTO' })
+      .set({ deploymentMode: 'AUTO', reviewBatchSize: 0 })
       .where(eq(projects.id, f.project.id))
       .run();
     const a = await feature(f, 'A preview');
@@ -104,7 +104,7 @@ it('recovers an already-queued confirmation against its bound deployment rather 
   try {
     f.store.db
       .update(projects)
-      .set({ deploymentMode: 'AUTO' })
+      .set({ deploymentMode: 'AUTO', reviewBatchSize: 0 })
       .where(eq(projects.id, f.project.id))
       .run();
     const a = await feature(f, 'Queued A'),

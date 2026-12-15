@@ -26,6 +26,9 @@ export const projects = sqliteTable('projects', {
   deploymentMode: text('deployment_mode').notNull().default('AUTO'),
   deploymentConfigPath: text('deployment_config_path').notNull().default('.workbench/deploy.json'),
   currentDeploymentId: text('current_deployment_id'),
+  reviewBatchSize: integer('review_batch_size').notNull().default(3),
+  reviewLockId: text('review_lock_id'),
+  acceptingBatchId: text('accepting_batch_id'),
   autoCleanupEnabled: integer('auto_cleanup_enabled', { mode: 'boolean' }).notNull().default(true),
   cleanupRequestedAt: integer('cleanup_requested_at'),
   ...timestamps(),
@@ -86,6 +89,7 @@ export const agentThreads = sqliteTable('agent_threads', {
   runId: text('run_id'),
 });
 export const tickets = sqliteTable('tickets', {
+  needsBatch: integer('needs_batch', { mode: 'boolean' }).notNull().default(false),
   ...base(),
   title: text('title').notNull(),
   description: text('description').notNull(),
@@ -152,6 +156,13 @@ export const workspaces = sqliteTable('workspaces', {
   dependencyInputs: text('dependency_inputs', { mode: 'json' }).$type<Record<string, string>>(),
 });
 export const actions = sqliteTable('actions', {
+  reviewBatch: text('review_batch', { mode: 'json' }).$type<{
+    inputs: Record<string, string>;
+    manual: boolean;
+    base?: string;
+    commit?: string;
+    acceptedAt?: number;
+  }>(),
   ...base(),
   description: text('description').notNull(),
   type: text('type').notNull(),
@@ -312,6 +323,7 @@ export const deployments = sqliteTable('deployments', {
   artifactCleanupCheckedAt: integer('artifact_cleanup_checked_at'),
   artifactCleanedAt: integer('artifact_cleaned_at'),
   previousDeploymentId: text('previous_deployment_id'),
+  batchActionId: text('batch_action_id'),
   restoredFromId: text('restored_from_id'),
   resultId: text('result_id'),
   pid: integer('pid'),

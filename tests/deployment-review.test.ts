@@ -18,7 +18,7 @@ async function setup() {
   const site = await reviewSite(f.repositoryPath, f.root);
   f.store.db
     .update(projects)
-    .set({ deploymentMode: 'AUTO' })
+    .set({ deploymentMode: 'AUTO', reviewBatchSize: 0 })
     .where(eq(projects.id, f.project.id))
     .run();
   const create = async (title: string) => {

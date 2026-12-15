@@ -30,6 +30,7 @@ export class Projects {
       id: id(),
       name: parsed.name,
       description: parsed.description,
+      reviewBatchSize: parsed.reviewBatchSize,
       deploymentMode: parsed.deploymentMode,
       deploymentConfigPath: parsed.deploymentConfigPath,
       ...repo,

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 import {
   tickets,
+  projects,
   plans,
   approvals,
   jobs,
@@ -557,6 +558,11 @@ export class Tasks {
     )
       throw new DomainError('ACCEPTANCE_BUSY', '正在登记验收并合入主分支，请完成后再提交修改意见');
     const ticket = this.ticket(ticketId);
+    if (
+      this.db.select().from(projects).where(eq(projects.id, ticket.projectId)).get()
+        ?.acceptingBatchId
+    )
+      throw new DomainError('ACCEPTANCE_BUSY', '正在登记集成验收，请稍后再提交修改意见');
     assertTicketTransition(ticket.status, 'CHANGES_REQUESTED');
     const active = this.db
       .select()

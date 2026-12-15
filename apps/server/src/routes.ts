@@ -117,6 +117,7 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
         name: z.string().trim().min(1).max(100).optional(),
         description: z.string().max(4000).optional(),
         status: z.enum(['ACTIVE', 'PAUSED', 'ARCHIVED']).optional(),
+        reviewBatchSize: z.number().int().min(0).max(100).optional(),
         deploymentMode: z.enum(['AUTO', 'NONE']).optional(),
         deploymentConfigPath: z.string().min(1).optional(),
         autoCleanupEnabled: z.boolean().optional(),
@@ -610,6 +611,26 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
   app.get('/api/projects/:projectId/deployment-review', async (request) =>
     deploymentReview(db, param(request, 'projectId')),
   );
+  app.post('/api/projects/:id/review-batches', async (request) => {
+    const body = z
+      .object({
+        inputs: z.record(z.string().uuid(), z.string().uuid()),
+        testScope: z.enum(testScopes).default('TARGETED'),
+      })
+      .parse(request.body);
+    return w.scheduler.batches.request(param(request, 'id'), body.inputs, body.testScope);
+  });
+  app.post('/api/projects/:id/review-lock', async (request) => {
+    const { deploymentId, locked } = z
+      .object({ deploymentId: z.string().uuid(), locked: z.boolean() })
+      .parse(request.body);
+    w.scheduler.batches.lock(param(request, 'id'), deploymentId, locked);
+    return { locked };
+  });
+  app.post('/api/projects/:id/review-acceptance', async (request) => {
+    const { deploymentId } = z.object({ deploymentId: z.string().uuid() }).parse(request.body);
+    return w.scheduler.batches.accept(param(request, 'id'), deploymentId);
+  });
   app.post('/api/tickets/:id/switch-deployment', async (request) => {
     const ticket = w.tasks.ticket(param(request, 'id'));
     const input = z

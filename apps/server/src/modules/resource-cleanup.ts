@@ -93,6 +93,7 @@ export class ResourceCleanup {
         const p = tx.select().from(projects).where(eq(projects.id, projectId)).get();
         if (
           !p ||
+          p.acceptingBatchId ||
           tx
             .select()
             .from(ticketIntegrations)

@@ -4350,3 +4350,52 @@ code.execution-command {
 .issue-sidebar .mainline-actions:empty {
   display: none;
 }
+
+.batch-buttons,
+.batch-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.batch-panel {
+  padding: 18px 22px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  font-size: 0.81rem;
+  overflow-wrap: anywhere;
+}
+.batch-panel .batch-summary strong {
+  margin-right: auto;
+}
+.batch-items {
+  max-height: 40vh;
+  overflow: auto;
+}
+.batch-item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 4px;
+  border-top: 1px solid var(--line);
+}
+.batch-item input {
+  accent-color: var(--accent);
+}
+.batch-item code,
+.batch-panel .muted {
+  font-size: 0.74rem;
+  color: #91a4b6;
+}
+.batch-progress {
+  padding: 10px;
+  background: var(--bg);
+  border-radius: 6px;
+}
+.batch-panel .button {
+  min-height: 30px;
+  font-size: 0.77rem;
+  padding: 5px 9px;
+}

@@ -53,6 +53,7 @@ import { git } from '../infrastructure/git.js';
 import { ticketAnswerContext } from './answers.js';
 import type { Acceptances } from './acceptances.js';
 import type { ResourceCleanup } from './resource-cleanup.js';
+import { BatchReview } from './batch-review.js';
 import { Preparations } from './preparations.js';
 
 export class Scheduler {
@@ -68,6 +69,7 @@ export class Scheduler {
     string,
     { runId: string; reason: string; stopped: boolean }
   >();
+  readonly batches: BatchReview;
   constructor(
     readonly db: Db,
     readonly root: string,
@@ -78,7 +80,9 @@ export class Scheduler {
     readonly deployments: Deployments,
     readonly acceptances: Acceptances,
     readonly cleanup: ResourceCleanup,
-  ) {}
+  ) {
+    this.batches = new BatchReview(db, root, tasks, acceptances, deployments);
+  }
   claim(projectId: string): { job: Job; run: Run } | null {
     return this.db.transaction(
       (tx) => {
@@ -102,6 +106,9 @@ export class Scheduler {
           .from(jobs)
           .where(and(eq(jobs.projectId, projectId), eq(jobs.status, 'PENDING')))
           .orderBy(
+            desc(
+              sql`exists (select 1 from actions where actions.id = ${jobs.targetId} and actions.review_batch is not null)`,
+            ),
             desc(sql`${jobs.priority} + min(20, (unixepoch() * 1000 - ${jobs.createdAt}) / 60000)`),
             jobs.createdAt,
             jobs.id,
@@ -286,6 +293,15 @@ export class Scheduler {
           this.tasks.onTicketCreated?.(ticket.id);
         }
       }
+      if (
+        !this.db.select().from(projectClaims).where(eq(projectClaims.projectId, projectId)).get()
+      ) {
+        try {
+          this.batches.schedule(projectId);
+        } catch (error) {
+          emit(this.db, projectId, 'queue.error', { error: String(error) });
+        }
+      }
       for (let count = 0; count < 20; count++) {
         const claim = this.claim(projectId);
         if (!claim) break;
@@ -321,6 +337,8 @@ export class Scheduler {
     let workspace = job.workspaceId
       ? this.db.select().from(workspaces).where(eq(workspaces.id, job.workspaceId)).get()
       : null;
+    if (!workspace && job.jobType === 'ACTION' && this.tasks.action(job.targetId).reviewBatch)
+      workspace = await this.batches.workspace(job.targetId);
     if (
       !workspace &&
       job.jobType === 'ACTION' &&
@@ -549,6 +567,7 @@ export class Scheduler {
             validationOnly: action.validationOnly,
             integration: !!action.integrationContext,
             willDeploy:
+              !!action.reviewBatch ||
               !!action.deploymentTicketId ||
               (!!action.integrationContext && this.deployments.required(job.projectId)),
           }
@@ -756,12 +775,23 @@ export class Scheduler {
           job.jobType === 'ACTION' ? this.tasks.action(job.targetId).integrationContext : null;
         const resultTicketId =
           preparation?.ticketId ?? (job.jobType === 'TICKET' ? job.targetId : null);
+        let needsMain = false;
         if (report.outcome === 'COMPLETED' && resultTicketId) {
           try {
-            await this.acceptances.mainline.assertContainsMain(
-              job.projectId,
-              await git(workspace.path, ['rev-parse', 'HEAD']),
-            );
+            await this.acceptances.mainline
+              .assertContainsMain(job.projectId, await git(workspace.path, ['rev-parse', 'HEAD']))
+              .catch((error) => {
+                const project = this.projectManager.get(job.projectId);
+                if (
+                  job.jobType === 'TICKET' &&
+                  project.reviewBatchSize &&
+                  project.deploymentMode === 'AUTO' &&
+                  error instanceof DomainError &&
+                  error.code === 'MAINLINE_STALE'
+                )
+                  needsMain = true;
+                else throw error;
+              });
             if (preparation) {
               if (
                 (action?.testScope !== 'NONE' && !report.tests.length) ||
@@ -829,6 +859,23 @@ export class Scheduler {
             ],
           };
         }
+        if (action?.reviewBatch && report.outcome === 'COMPLETED') {
+          // Validation has ended. The deployment supervises its own processes.
+          started = false;
+          if (action.testScope !== 'NONE' && !report.tests.some((t) => t.result === 'PASSED'))
+            throw new DomainError('VALIDATION_REQUIRED', '集成回归缺少通过的测试记录');
+          this.db
+            .update(runs)
+            .set({ report, updatedAt: Date.now() })
+            .where(eq(runs.id, run.id))
+            .run();
+          await this.batches.publish(job, run, workspace);
+        }
+        const deferDeployment =
+          needsMain ||
+          (job.jobType === 'TICKET' &&
+            report.outcome === 'COMPLETED' &&
+            this.batches.defer(job.projectId, job.targetId));
         const deployAfter =
           preparation && this.deployments.required(job.projectId)
             ? preparation.ticketId
@@ -837,7 +884,10 @@ export class Scheduler {
               : null;
         if (
           report.outcome === 'COMPLETED' &&
-          ((job.jobType === 'TICKET' && this.deployments.required(job.projectId)) || deployAfter)
+          ((job.jobType === 'TICKET' &&
+            !deferDeployment &&
+            this.deployments.required(job.projectId)) ||
+            deployAfter)
         ) {
           const deploymentTicketId = deployAfter ?? job.targetId;
           const deploymentWorkspace = preparation
@@ -953,7 +1003,7 @@ export class Scheduler {
               .set({
                 status: report.outcome === 'COMPLETED' ? 'REVIEW' : report.outcome,
                 ...(report.outcome === 'COMPLETED' && completedResultId
-                  ? { currentResultId: completedResultId }
+                  ? { currentResultId: completedResultId, needsBatch: deferDeployment }
                   : {}),
                 updatedAt: Date.now(),
               })
@@ -1000,7 +1050,7 @@ export class Scheduler {
         error instanceof RuntimeUnavailableError ||
         this.runtimes.config(job.projectId).runtimeStatus === 'RECOVERING';
       // When execution was started, a failed RPC alone does not prove children stopped.
-      let stopped = !started;
+      let stopped = !started && !(error instanceof DeploymentFailure && !error.stopped);
       if (started) {
         try {
           const identity = this.db.select().from(runs).where(eq(runs.id, run.id)).get()
@@ -1061,6 +1111,19 @@ export class Scheduler {
       });
     } finally {
       if (lease) clearInterval(lease);
+      if (
+        workspace &&
+        job.jobType === 'ACTION' &&
+        this.tasks.action(job.targetId).reviewBatch &&
+        ['COMPLETED', 'FAILED', 'CANCELLED'].includes(this.tasks.job(job.id).status)
+      ) {
+        await this.batches.dispose(job.targetId, workspace).catch((error) =>
+          emit(this.db, job.projectId, 'batch.cleanup_failed', {
+            actionId: job.targetId,
+            error: String(error),
+          }),
+        );
+      }
     }
   }
   private async deploy(
@@ -1249,6 +1312,7 @@ export class Scheduler {
         continue;
       const run = this.db.select().from(runs).where(eq(runs.id, d.runId)).get();
       if (!run || run.status !== 'DEPLOYING') continue;
+      if (d.batchActionId) continue;
       const promise = this.restartDelivery(job, run, d.id, true).finally(() =>
         this.active.delete(job.id),
       );
@@ -1861,6 +1925,13 @@ export class Scheduler {
       });
       void this.pump(projectId);
       return this.tasks.job(jobId);
+    }
+    if (
+      job.jobType === 'ACTION' &&
+      this.tasks.action(job.targetId).reviewBatch &&
+      (job.status === 'FAILED' || deployment)
+    ) {
+      throw new DomainError('BATCH_RETRY', '请从集成验收面板重新选择成果并集成');
     }
     let syncOnResume = false;
     if (

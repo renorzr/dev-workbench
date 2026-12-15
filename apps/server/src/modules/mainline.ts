@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import {
   projects,
   tickets,
@@ -25,6 +25,7 @@ export class Mainline {
   onQueued?: (projectId: string) => void;
   constructor(readonly db: Db) {}
   running(projectId: string) {
+    if (this.project(projectId).acceptingBatchId) return true;
     return !!this.db
       .select()
       .from(ticketIntegrations)
@@ -368,6 +369,11 @@ export class Mainline {
   }
   recover() {
     this.db
+      .update(projects)
+      .set({ acceptingBatchId: null })
+      .where(sql`${projects.acceptingBatchId} is not null`)
+      .run();
+    this.db
       .update(ticketIntegrations)
       .set({ status: 'PENDING', updatedAt: Date.now() })
       .where(eq(ticketIntegrations.status, 'RUNNING'))
@@ -379,6 +385,77 @@ export class Mainline {
       .set({ ...values, updatedAt: Date.now() })
       .where(eq(ticketIntegrations.id, record.id))
       .run();
+  }
+  async mergeBatch(
+    projectId: string,
+    base: string,
+    commit: string,
+    validate: () => void,
+    prepareRefs: () => Promise<void>,
+  ) {
+    return withMainlineLock(projectId, async () => {
+      const p = this.project(projectId);
+      const preview = await this.assertMergeable(projectId, commit);
+      if (preview.head !== base && preview.head !== commit)
+        throw new DomainError('MAINLINE_CHANGED', '主分支已更新，请重新集成后验收');
+      validate();
+      await prepareRefs();
+      validate();
+      return this.advance(projectId, p.defaultBranch, commit, base, preview, validate);
+    });
+  }
+  private async advance(
+    projectId: string,
+    branch: string,
+    commit: string,
+    beforeCommit: string | null | undefined,
+    preview: MainlineDetail,
+    validate: () => void,
+  ) {
+    const p = this.project(projectId);
+    if (!preview.head) throw new DomainError('MAINLINE_CHANGED', '主分支不可用');
+    if (preview.state !== 'INCLUDED') {
+      if (beforeCommit && beforeCommit !== preview.head)
+        throw new DomainError('MAINLINE_CHANGED', '恢复期间主分支已变化，请重新检查后重试');
+      const checkout = await this.checkout(p.repositoryPath, branch);
+      if (checkout && (await git(checkout, ['status', '--porcelain=v1', '--untracked-files=all'])))
+        throw new DomainError(
+          'MAINLINE_DIRTY',
+          '主分支工作区存在未提交修改，请先查看并处理这些修改，再重试合入',
+        );
+      validate();
+      await this.assertWorkspaceAvailable(p.id);
+      if ((await git(p.repositoryPath, ['rev-parse', `refs/heads/${branch}`])) !== preview.head)
+        throw new DomainError('MAINLINE_CHANGED', '主分支已变化，请刷新后重试');
+      if (checkout)
+        await git(checkout, [
+          '-c',
+          'core.hooksPath=/dev/null',
+          'merge',
+          '--ff-only',
+          '--no-autostash',
+          '--no-edit',
+          commit,
+        ]);
+      else {
+        // Updating an un-checked-out branch cannot desynchronize a user's index.
+        // Recheck checkout ownership immediately before the atomic ref update.
+        if (await this.checkout(p.repositoryPath, branch))
+          throw new DomainError('MAINLINE_CHANGED', '默认分支被其他工作区检出，请重试');
+        await git(p.repositoryPath, [
+          '-c',
+          'core.hooksPath=/dev/null',
+          'update-ref',
+          `refs/heads/${branch}`,
+          commit,
+          preview.head,
+        ]);
+      }
+    }
+    const merged = await git(p.repositoryPath, ['rev-parse', `refs/heads/${branch}`]);
+    if (!(await this.ancestor(p.repositoryPath, commit, merged)))
+      throw new DomainError('MAINLINE_CHANGED', '合入后主分支版本发生变化');
+    return merged;
   }
   async merge(record: TicketIntegration, validate: () => void = () => {}) {
     return withMainlineLock(record.projectId, () => this.mergeNow(record, validate));
@@ -403,53 +480,14 @@ export class Mainline {
       if (preview.state === 'DIVERGED')
         throw new DomainError('MAINLINE_STALE', '主分支与成果已分叉，请同步主分支并重新验证');
       this.update(record, { status: 'RUNNING', beforeCommit: record.beforeCommit ?? preview.head });
-      if (preview.state !== 'INCLUDED') {
-        if (record.beforeCommit && record.beforeCommit !== preview.head)
-          throw new DomainError('MAINLINE_CHANGED', '恢复期间主分支已变化，请重新检查后重试');
-        const checkout = await this.checkout(p.repositoryPath, record.branch);
-        if (
-          checkout &&
-          (await git(checkout, ['status', '--porcelain=v1', '--untracked-files=all']))
-        )
-          throw new DomainError(
-            'MAINLINE_DIRTY',
-            '主分支工作区存在未提交修改，请先查看并处理这些修改，再重试合入',
-          );
-        validate();
-        await this.assertWorkspaceAvailable(p.id);
-        if (
-          (await git(p.repositoryPath, ['rev-parse', `refs/heads/${record.branch}`])) !==
-          preview.head
-        )
-          throw new DomainError('MAINLINE_CHANGED', '主分支已变化，请刷新后重试');
-        if (checkout)
-          await git(checkout, [
-            '-c',
-            'core.hooksPath=/dev/null',
-            'merge',
-            '--ff-only',
-            '--no-autostash',
-            '--no-edit',
-            record.resultCommit,
-          ]);
-        else {
-          // Updating an un-checked-out branch cannot desynchronize a user's index.
-          // Recheck checkout ownership immediately before the atomic ref update.
-          if (await this.checkout(p.repositoryPath, record.branch))
-            throw new DomainError('MAINLINE_CHANGED', '默认分支被其他工作区检出，请重试');
-          await git(p.repositoryPath, [
-            '-c',
-            'core.hooksPath=/dev/null',
-            'update-ref',
-            `refs/heads/${record.branch}`,
-            record.resultCommit,
-            preview.head,
-          ]);
-        }
-      }
-      const merged = await git(p.repositoryPath, ['rev-parse', `refs/heads/${record.branch}`]);
-      if (!(await this.ancestor(p.repositoryPath, record.resultCommit, merged)))
-        throw new DomainError('MAINLINE_CHANGED', '合入后主分支版本发生变化');
+      const merged = await this.advance(
+        p.id,
+        record.branch,
+        record.resultCommit,
+        record.beforeCommit,
+        preview,
+        validate,
+      );
       this.update(record, {
         status: 'COMPLETED',
         mergedCommit: merged,

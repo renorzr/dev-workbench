@@ -85,6 +85,8 @@ export class Acceptances {
     const project = requireValue(
       this.db.select().from(projects).where(eq(projects.id, ticket.projectId)).get(),
     );
+    if (project.reviewLockId && project.reviewLockId !== deploymentId)
+      throw new DomainError('REVIEW_LOCKED', '请先解除当前验收版本的锁定');
     if (project.status !== 'ACTIVE')
       throw new DomainError('PROJECT_INACTIVE', '请先启用项目再验收');
     const result = requireValue(
@@ -122,6 +124,7 @@ export class Acceptances {
     } else if (deploymentId !== null) {
       throw new DomainError('DEPLOYMENT_CHANGED', '此项目无需部署，请刷新后验收');
     }
+    if (project.acceptingBatchId) throw new DomainError('BATCH_BUSY', '项目正在集成验收');
     return { ticket, project, result };
   }
   private unaccepted(inputs: Record<string, string>) {
@@ -371,8 +374,15 @@ export class Acceptances {
             })
             .where(eq(ticketAcceptances.id, record.id))
             .run();
+          if (record.deploymentId)
+            tx.update(projects)
+              .set({ reviewLockId: null })
+              .where(
+                and(eq(projects.id, projectId), eq(projects.reviewLockId, record.deploymentId)),
+              )
+              .run();
           tx.update(tickets)
-            .set({ status: 'DONE', updatedAt: Date.now() })
+            .set({ status: 'DONE', needsBatch: false, updatedAt: Date.now() })
             .where(eq(tickets.id, record.ticketId))
             .run();
           emit(tx, projectId, 'ticket.updated', {

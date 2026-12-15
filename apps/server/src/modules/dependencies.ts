@@ -249,7 +249,7 @@ export class Dependencies {
   covers(deploymentId: string, ticketId: string) {
     const d = this.db.select().from(deployments).where(eq(deployments.id, deploymentId)).get();
     const t = this.db.select().from(tickets).where(eq(tickets.id, ticketId)).get();
-    if (!d || !t || d.projectId !== t.projectId) return false;
+    if (!d || !t || d.batchActionId || d.projectId !== t.projectId) return false;
     if (!d.resultId) return d.ticketId === ticketId && !t.currentResultId; // Legacy verified deployments.
     const result = this.result(d.resultId);
     return Boolean(

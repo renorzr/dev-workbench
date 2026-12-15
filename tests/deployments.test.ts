@@ -109,7 +109,7 @@ if(phase==='rollback') for(const f of ['index.html','.workbench-deployment.json'
     }
     f.store.db
       .update(projects)
-      .set({ deploymentMode: 'AUTO' })
+      .set({ deploymentMode: 'AUTO', reviewBatchSize: 0 })
       .where(eq(projects.id, f.project.id))
       .run();
   }
@@ -256,7 +256,7 @@ it('missing configuration cannot become REVIEW, and a deployment Action reuses c
   try {
     f.store.db
       .update(projects)
-      .set({ deploymentMode: 'AUTO' })
+      .set({ deploymentMode: 'AUTO', reviewBatchSize: 0 })
       .where(eq(projects.id, f.project.id))
       .run();
     const ticket = f.createTicket();
@@ -489,7 +489,7 @@ it('a maintenance Action can configure deployment then publish a named Ticket in
   try {
     f.store.db
       .update(projects)
-      .set({ deploymentMode: 'AUTO' })
+      .set({ deploymentMode: 'AUTO', reviewBatchSize: 0 })
       .where(eq(projects.id, f.project.id))
       .run();
     const ticket = f.createTicket();

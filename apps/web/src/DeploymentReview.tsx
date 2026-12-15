@@ -43,6 +43,14 @@ export function DeploymentStateBadge({
   ticketId: string;
   resultId?: string | null;
 }) {
+  if (review?.batch) {
+    const version = review.batch.inputs[ticketId];
+    return version ? (
+      <span className="deployment-live-badge">
+        {version === resultId ? '已集成' : '旧成果生效'}
+      </span>
+    ) : null;
+  }
   if (review?.current?.ticketId !== ticketId) return null;
   return (
     <span className="deployment-live-badge">

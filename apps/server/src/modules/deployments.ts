@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import {
+  actions,
   deployments,
   executionEvents,
   projects,
@@ -54,6 +55,7 @@ export const deploymentConfigSchema = z
 type Config = z.infer<typeof deploymentConfigSchema>;
 type Deployment = typeof deployments.$inferSelect;
 interface DeploymentInput {
+  batchActionId?: string;
   projectId: string;
   ticketId: string;
   jobId: string;
@@ -303,6 +305,8 @@ export class Deployments {
   }
   private async prepareArtifact(input: DeploymentInput, artifactId: string) {
     const source = this.get(artifactId);
+    if (source.batchActionId)
+      throw new DeploymentFailure('历史集成请从集成验收面板重新组合', artifactId);
     if (
       source.status !== 'READY' ||
       source.artifactStatus !== 'ACTIVE' ||
@@ -596,9 +600,14 @@ export class Deployments {
   private ready(d: Deployment) {
     if (this.closing || this.interrupted.has(d.jobId))
       throw new DeploymentInterrupted('部署已中断，保留验证现场', d.id);
+    const batch = this.checkReview(d);
     this.db.transaction((tx) => {
       tx.update(projects)
-        .set({ currentDeploymentId: d.id, updatedAt: Date.now() })
+        .set({
+          currentDeploymentId: d.id,
+          reviewLockId: batch?.manual ? d.id : null,
+          updatedAt: Date.now(),
+        })
         .where(eq(projects.id, d.projectId))
         .run();
       tx.update(deployments)
@@ -633,7 +642,7 @@ export class Deployments {
     } catch (error) {
       this.db
         .update(projects)
-        .set({ currentDeploymentId: null })
+        .set({ currentDeploymentId: null, reviewLockId: null })
         .where(and(eq(projects.id, d.projectId), eq(projects.currentDeploymentId, d.id)))
         .run();
       throw new DomainError(
@@ -652,11 +661,32 @@ export class Deployments {
     }
     this.db
       .update(projects)
-      .set({ currentDeploymentId: null })
+      .set({ currentDeploymentId: null, reviewLockId: null })
       .where(eq(projects.id, d.projectId))
       .run();
   }
+  private checkReview(input: DeploymentInput | Deployment) {
+    const p = requireValue(
+      this.db.select().from(projects).where(eq(projects.id, input.projectId)).get(),
+    );
+    const batch = input.batchActionId
+      ? requireValue(
+          this.db.select().from(actions).where(eq(actions.id, input.batchActionId)).get()
+            ?.reviewBatch,
+        )
+      : null;
+    if (p.acceptingBatchId || (p.reviewLockId && !batch?.manual))
+      throw new DomainError('REVIEW_LOCKED', '验收版本已锁定，请先在集成验收面板解锁');
+    if (batch)
+      for (const [key, rid] of Object.entries(batch.inputs)) {
+        const ticket = this.db.select().from(tickets).where(eq(tickets.id, key)).get();
+        if (ticket?.status !== 'REVIEW' || ticket.currentResultId !== rid)
+          throw new DomainError('RESULT_CHANGED', '集成成员已变化，请重新集成');
+      }
+    return batch;
+  }
   async execute(input: DeploymentInput, resumeId?: string, artifactId?: string) {
+    this.checkReview(input);
     this.interrupted.delete(input.jobId);
     let d = resumeId
       ? this.get(resumeId)
@@ -709,6 +739,7 @@ export class Deployments {
       if (this.staticPublications.enabled(d)) this.update(d.id, { phase: 'PREPARING' });
       await this.staticPublications.prepare(d, track);
       this.progress.delete(d.id);
+      this.checkReview(d);
       await this.command(d, config, 'PUBLISHING', config.deploy, publishCwd);
       await this.staticPublications.activate(d, track);
       await registerPublishedResources(d.id, d.artifactPath, config.publishedResources);
@@ -757,7 +788,7 @@ export class Deployments {
           message += `；回退未确认：${rollbackError instanceof Error ? rollbackError.message : rollbackError}`;
           this.db
             .update(projects)
-            .set({ currentDeploymentId: null })
+            .set({ currentDeploymentId: null, reviewLockId: null })
             .where(eq(projects.id, d.projectId))
             .run();
         }

@@ -9,11 +9,13 @@ import { regressionScopeLabels } from './TestCoverage';
 
 export function TicketAcceptance({
   ticket,
+  batchMember,
   project,
   ready,
   accept,
 }: {
   ticket: Ticket;
+  batchMember?: boolean;
   project: Project;
   ready: boolean;
   accept: (resultId: string, deploymentId: string | null) => Promise<void>;
@@ -142,7 +144,7 @@ export function TicketAcceptance({
     <section className="ticket-acceptance" aria-label="验收与 Git 提交">
       <div className="section-heading">
         <h3>验收与 Git 提交</h3>
-        {ticket.status === 'REVIEW' && (
+        {!batchMember && ticket.status === 'REVIEW' && (
           <button
             className="button primary"
             disabled={

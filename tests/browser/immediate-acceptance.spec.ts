@@ -20,7 +20,12 @@ async function setup(page: Page, name: string, deploy = false) {
   if (site) sites.push(site);
   const project = await (
     await page.request.post('/api/projects', {
-      data: { name, repositoryPath: path, deploymentMode: deploy ? 'AUTO' : 'NONE' },
+      data: {
+        name,
+        repositoryPath: path,
+        reviewBatchSize: 0,
+        deploymentMode: deploy ? 'AUTO' : 'NONE',
+      },
     })
   ).json();
   const create = async (title: string) => {

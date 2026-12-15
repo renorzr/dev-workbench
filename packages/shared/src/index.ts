@@ -110,6 +110,7 @@ export const projectInput = z.object({
   repositoryPath: z.string().min(1),
   description: z.string().max(4000).default(''),
   defaultBranch: z.string().optional(),
+  reviewBatchSize: z.number().int().min(0).max(100).default(3),
   deploymentMode: z.enum(['AUTO', 'NONE']).default('AUTO'),
   deploymentConfigPath: z.string().min(1).default('.workbench/deploy.json'),
 });
@@ -220,6 +221,8 @@ export type PendingQuestion = {
 };
 
 export interface Project {
+  reviewBatchSize?: number;
+  reviewLockId?: string | null;
   autoCleanupEnabled?: boolean;
   cleanupRequestedAt?: number | null;
   id: string;
@@ -261,6 +264,7 @@ export interface Message {
   updatedAt: number;
 }
 export interface Ticket {
+  needsBatch?: boolean;
   id: string;
   projectId: string;
   title: string;
@@ -481,7 +485,10 @@ export interface RuntimeConfig {
   updatedAt: number;
 }
 export interface Snapshot {
-  dependencyStates?: Record<string, { ready: boolean; reasons: string[] }>;
+  dependencyStates?: Record<
+    string,
+    { ready: boolean; reasons: string[]; inputs?: Record<string, string> }
+  >;
   project: Project;
   conversations: Conversation[];
   tickets: Ticket[];
@@ -501,6 +508,15 @@ export interface Snapshot {
   events: WorkbenchEvent[];
 }
 export interface DeploymentReview {
+  batch?: { id: string; inputs: Record<string, string>; acceptedAt?: number } | null;
+  latestBatch?: {
+    id: string;
+    status: string;
+    error?: string | null;
+    scope: TestScope | null;
+    inputs: Record<string, string>;
+  } | null;
+  locked?: boolean;
   projectId: string;
   current: {
     id: string;

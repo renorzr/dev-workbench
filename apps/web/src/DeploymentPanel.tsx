@@ -1,3 +1,4 @@
+import { openReview } from './BatchPanel';
 import { TicketNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
@@ -7,6 +8,7 @@ import { formatDateTime } from './time';
 import { SwitchTicketDeployment, DeploymentStateBadge } from './DeploymentReview';
 type Deployment = {
   id: string;
+  batchActionId?: string | null;
   resultId: string | null;
   ticketId: string;
   runId: string;
@@ -143,7 +145,9 @@ export function DeploymentPanel({
       clearTimeout(timer);
     };
   }, [ticket.id, ticket.currentResultId, project.id]);
-  const ticketRecords = records.filter((d) => d.ticketId === ticket.id);
+  const ticketRecords = records.filter((d) => d.ticketId === ticket.id && !d.batchActionId);
+  const batch = deploymentReview?.batch;
+  const included = batch?.inputs[ticket.id] === ticket.currentResultId && !!ticket.currentResultId;
   const candidate = deploymentReview?.candidates.find((t) => t.ticketId === ticket.id);
   const current = ticketRecords.find(
     (d) => d.id === project.currentDeploymentId && d.status === 'READY',
@@ -203,7 +207,17 @@ export function DeploymentPanel({
           )}
       </div>
       {latest?.status === 'RUNNING' && <DeploymentTiming record={latest} />}
-      {deploymentReview?.current && deploymentReview.current.ticketId !== ticket.id && (
+      {batch && (
+        <p>
+          {included
+            ? '当前集成已包含本成果'
+            : batch.inputs[ticket.id]
+              ? '已集成旧成果'
+              : '当前集成未包含本成果'}{' '}
+          · {Object.keys(batch.inputs).length} 个 Ticket
+        </p>
+      )}
+      {!batch && deploymentReview?.current && deploymentReview.current.ticketId !== ticket.id && (
         <p className="deployment-owner">
           生效版本
           <a href={`/projects/${project.id}/tickets/${deploymentReview.current.ticketId}`}>
@@ -217,15 +231,40 @@ export function DeploymentPanel({
           />
         </p>
       )}
-      {ticket.status === 'REVIEW' && candidate && candidate.mode !== 'CURRENT' && (
-        <SwitchTicketDeployment compact candidate={candidate} projectId={project.id} />
-      )}
+      {!included &&
+        !deploymentReview?.locked &&
+        ticket.status === 'REVIEW' &&
+        candidate &&
+        candidate.mode !== 'CURRENT' && (
+          <SwitchTicketDeployment compact candidate={candidate} projectId={project.id} />
+        )}
       {current && !currentResultMatches && (
         <p className="amber-text">旧成果生效，尚未部署最新待验收版本。</p>
       )}
-      {current ? (
+      {included ? null : current ? (
         <p>
-          <a className="button primary" href={reviewUrl!.href} target="_blank" rel="noreferrer">
+          <a
+            className="button primary"
+            href={reviewUrl!.href}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(e) => {
+              if (
+                !project.reviewBatchSize ||
+                ticket.status !== 'REVIEW' ||
+                !currentResultMatches ||
+                deploymentReview?.locked
+              )
+                return;
+              e.preventDefault();
+              void openReview(reviewUrl!.href, async () => {
+                await api('/api/projects/' + project.id + '/review-lock', 'POST', {
+                  deploymentId: current.id,
+                  locked: true,
+                });
+              }).catch((err) => setError(err instanceof Error ? err.message : '锁定失败'));
+            }}
+          >
             <ExternalLink size={14} />
             {currentResultMatches ? '打开验收页面' : '查看当前历史版本'}
           </a>

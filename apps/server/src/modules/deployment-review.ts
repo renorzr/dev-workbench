@@ -1,6 +1,7 @@
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull } from 'drizzle-orm';
 import {
   actions,
+  jobs,
   deployments,
   projects,
   tickets,
@@ -21,6 +22,7 @@ export function deploymentReview(db: Db, projectId: string): DeploymentReview {
   const records = db
     .select({
       id: deployments.id,
+      batchActionId: deployments.batchActionId,
       ticketId: deployments.ticketId,
       resultId: deployments.resultId,
       status: deployments.status,
@@ -59,14 +61,50 @@ export function deploymentReview(db: Db, projectId: string): DeploymentReview {
       ),
     )
     .all();
+  const currentBatch = live?.batchActionId
+    ? db.select().from(actions).where(eq(actions.id, live.batchActionId)).get()?.reviewBatch
+    : null;
+  const latest = db
+    .select({
+      id: actions.id,
+      status: actions.status,
+      scope: actions.testScope,
+      batch: actions.reviewBatch,
+      error: jobs.error,
+    })
+    .from(actions)
+    .leftJoin(jobs, and(eq(jobs.targetId, actions.id), eq(jobs.jobType, 'ACTION')))
+    .where(and(eq(actions.projectId, projectId), isNotNull(actions.reviewBatch)))
+    .orderBy(desc(actions.createdAt))
+    .get();
   return {
     projectId,
+    locked: !!project.reviewLockId,
+    batch:
+      live?.batchActionId && currentBatch
+        ? {
+            id: live.batchActionId,
+            inputs: currentBatch.inputs,
+            acceptedAt: currentBatch.acceptedAt,
+          }
+        : null,
+    latestBatch: latest?.batch
+      ? {
+          id: latest.id,
+          status: latest.status,
+          inputs: latest.batch.inputs,
+          scope: latest.scope,
+          error: latest.error,
+        }
+      : null,
     current:
       live && owner
         ? {
             id: live.id,
             ticketId: owner.id,
-            ticketTitle: owner.title,
+            ticketTitle: currentBatch
+              ? '集成验收 · ' + Object.keys(currentBatch.inputs).length + ' 个 Ticket'
+              : owner.title,
             resultId: live.resultId,
             commit: live.resultId ? (commits.get(live.resultId) ?? null) : null,
             url: live.url,
