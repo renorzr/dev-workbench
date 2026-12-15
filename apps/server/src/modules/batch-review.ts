@@ -159,7 +159,61 @@ export class BatchReview {
       false,
     );
   }
-  request(projectId: string, inputs: Inputs, scope: TestScope, manual = true) {
+  // The first parent pins main. All other parents must match the failed
+  // batch exactly, without introducing history from an unrelated branch.
+  private async checkResolution(projectId: string, inputs: Inputs, commit: string, base: string) {
+    const p = this.project(projectId);
+    const parents = (
+      await git(p.repositoryPath, ['--no-replace-objects', 'show', '-s', '--format=%P', commit])
+    ).split(' ');
+    const deps = new Dependencies(this.db);
+    const expected = [
+      ...new Set(Object.values(inputs).map((rid) => deps.result(rid).commit)),
+    ].filter((c) => c !== base);
+    if (
+      parents.shift() !== base ||
+      !expected.length ||
+      parents.sort().join(' ') !== expected.sort().join(' ')
+    )
+      throw new DomainError(
+        'BATCH_PARENTS',
+        '冲突解决提交必须以最新主分支为第一父提交，并且只包含本批次的全部固定成果',
+      );
+  }
+  async retryResolved(projectId: string, failedActionId: string, commit: string) {
+    const failed = this.tasks.action(failedActionId);
+    if (
+      failed.projectId !== projectId ||
+      failed.status !== 'FAILED' ||
+      !failed.reviewBatch ||
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)
+    )
+      throw new DomainError('INVALID_BATCH', '请选择本项目失败的集成任务和完整提交号');
+    const p = this.project(projectId);
+    const base = await git(p.repositoryPath, [
+      'rev-parse',
+      '--verify',
+      'refs/heads/' + p.defaultBranch,
+    ]);
+    const { inputs } = failed.reviewBatch;
+    await this.checkResolution(projectId, inputs, commit, base);
+    if (this.project(projectId).reviewLockId)
+      throw new DomainError('REVIEW_LOCKED', '请先解除验收锁定');
+    return this.request(
+      projectId,
+      inputs,
+      failed.testScope === 'FULL' ? 'FULL' : 'TARGETED',
+      true,
+      { failedActionId, commit },
+    );
+  }
+  request(
+    projectId: string,
+    inputs: Inputs,
+    scope: TestScope,
+    manual = true,
+    resolution?: { failedActionId: string; commit: string },
+  ) {
     const p = this.project(projectId);
     if (p.status !== 'ACTIVE' || p.deploymentMode === 'NONE')
       throw new DomainError('INVALID_PROJECT', '请启用项目和本地部署');
@@ -176,10 +230,11 @@ export class BatchReview {
         description:
           '集成验收 ' +
           ids.map(label).join('、') +
+          (resolution ? '，已人工处理合并冲突，请重点验证冲突文件和组合效果' : '') +
           '。系统已在独立工作区合并所选固定成果。只验证组合后的交互和受影响模块，按所选范围检查，不改源码、不重复单项已通过的检查、不自行发布。',
       });
       tx.update(actions)
-        .set({ reviewBatch: { inputs, manual }, validationOnly: true })
+        .set({ reviewBatch: { inputs, manual, resolution }, validationOnly: true })
         .where(eq(actions.id, a.id))
         .run();
       // Consume this trigger once. Failures are visible and require explicit retry.
@@ -201,6 +256,19 @@ export class BatchReview {
     const base = await addWorktree(p.repositoryPath, path, branch, 'refs/heads/' + p.defaultBranch);
     try {
       const deps = new Dependencies(this.db);
+      if (batch.resolution) {
+        await this.checkResolution(p.id, batch.inputs, batch.resolution.commit, base);
+        await git(path, [
+          '-c',
+          'core.hooksPath=/dev/null',
+          'merge',
+          '--ff-only',
+          '--no-edit',
+          batch.resolution.commit,
+        ]);
+        if ((await git(path, ['rev-parse', 'HEAD'])) !== batch.resolution.commit)
+          throw new DomainError('BATCH_CHANGED', '冲突解决提交已变化');
+      }
       const included: string[] = [];
       for (const [key, rid] of Object.entries(batch.inputs)) {
         await deps.mergeInputs(path, { [key]: rid });

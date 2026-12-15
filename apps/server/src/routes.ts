@@ -620,6 +620,14 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
       .parse(request.body);
     return w.scheduler.batches.request(param(request, 'id'), body.inputs, body.testScope);
   });
+  app.post('/api/projects/:id/review-batches/:actionId/resolve', async (request) => {
+    const { commit } = z.object({ commit: z.string() }).parse(request.body);
+    return w.scheduler.batches.retryResolved(
+      param(request, 'id'),
+      param(request, 'actionId'),
+      commit,
+    );
+  });
   app.post('/api/projects/:id/review-lock', async (request) => {
     const { deploymentId, locked } = z
       .object({ deploymentId: z.string().uuid(), locked: z.boolean() })

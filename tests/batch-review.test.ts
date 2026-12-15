@@ -1,7 +1,13 @@
 import { it, expect } from 'vitest';
 import { fixture, until } from './helpers.js';
 import { reviewSite } from './deployment-review-helpers.js';
-import { projects, actions, deployments, ticketAcceptances } from '@workbench/database';
+import {
+  projects,
+  actions,
+  deployments,
+  ticketAcceptances,
+  ticketResults,
+} from '@workbench/database';
 import { git } from '../apps/server/src/infrastructure/git.js';
 import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -138,6 +144,38 @@ it('rejects missing dependencies and stale main, reports conflicts without overw
       'README.md',
     );
     expect(f.w.projects.get(p).currentDeploymentId).toBe(live);
+    const base = await git(f.repositoryPath, ['rev-parse', 'HEAD']);
+    const commits = [a, b].map(
+      (t) =>
+        db
+          .select()
+          .from(ticketResults)
+          .all()
+          .find((r) => r.id === t.currentResultId)!.commit,
+    );
+    await expect(service.retryResolved(p, conflict.id, commits[0]!)).rejects.toThrow(
+      '全部固定成果',
+    );
+    const resolved = await git(f.repositoryPath, [
+      'commit-tree',
+      commits[0] + '^{tree}',
+      '-p',
+      base,
+      '-p',
+      commits[0]!,
+      '-p',
+      commits[1]!,
+      '-m',
+      'Resolve the two edits using the first text',
+    ]);
+    const fixed = await service.retryResolved(p, conflict.id, resolved);
+    await until(() => f.w.tasks.action(fixed.id).status === 'COMPLETED', 15000);
+    const fixedProject = f.w.projects.get(p);
+    expect(f.w.tasks.action(fixed.id).reviewBatch?.commit).toBe(resolved);
+    expect(await git(f.repositoryPath, ['rev-parse', 'HEAD'])).toBe(base);
+    expect(fixedProject.reviewLockId).toBe(fixedProject.currentDeploymentId);
+    await expect(service.retryResolved(p, conflict.id, resolved)).rejects.toThrow('解除验收锁定');
+    service.lock(p, fixedProject.currentDeploymentId!, false);
     const retry = service.request(
       p,
       { [a.id]: a.currentResultId!, [child.id]: child.currentResultId! },

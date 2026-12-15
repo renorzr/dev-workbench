@@ -159,6 +159,7 @@ export const actions = sqliteTable('actions', {
   reviewBatch: text('review_batch', { mode: 'json' }).$type<{
     inputs: Record<string, string>;
     manual: boolean;
+    resolution?: { failedActionId: string; commit: string };
     base?: string;
     commit?: string;
     acceptedAt?: number;
