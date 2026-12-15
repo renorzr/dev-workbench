@@ -777,7 +777,7 @@ test('slow messages/projects/snapshot polling stays single-flight and cancels th
     expect(pending.projects).toBe(1);
     expect(pending.messages).toBe(1);
     const cancelled = page.waitForEvent('requestfailed', {
-      predicate: (request) => request.url().endsWith('/messages'),
+      predicate: (request) => new URL(request.url()).pathname.endsWith('/messages'),
     });
     await page.evaluate((projectId) => {
       history.pushState({}, '', `/projects/${projectId}/tickets`);
@@ -918,18 +918,21 @@ test('GFM renders in chat, Ticket discussion and execution replies without mobil
   });
   expect(projectResponse.ok()).toBe(true);
   const project = await projectResponse.json();
-  await page.route('**/api/conversations/*/messages', async (route) => {
+  await page.route('**/api/conversations/*/messages?*', async (route) => {
     await route.fulfill({
-      json: [
-        {
-          id: 'markdown-message',
-          conversationId: new URL(route.request().url()).pathname.split('/')[3],
-          role: 'assistant',
-          content: markdown,
-          status: 'COMPLETED',
-          createdAt: Date.now(),
-        },
-      ],
+      json: {
+        hasMore: false,
+        messages: [
+          {
+            id: 'markdown-message',
+            conversationId: new URL(route.request().url()).pathname.split('/')[3],
+            role: 'assistant',
+            content: markdown,
+            status: 'COMPLETED',
+            createdAt: Date.now(),
+          },
+        ],
+      },
     });
   });
   await page.goto(`/projects/${project.id}`);

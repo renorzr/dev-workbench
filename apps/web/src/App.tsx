@@ -5,6 +5,7 @@ import {
   Suspense,
   useState,
   useEffect,
+  useLayoutEffect,
   useRef,
   useCallback,
   type ReactNode,
@@ -855,6 +856,9 @@ function Dashboard({
   );
 }
 
+type MessagePage = { messages: Message[]; hasMore: boolean };
+const chatPageSize = 30;
+
 function Chat({
   snapshot,
   execute,
@@ -882,6 +886,9 @@ function Chat({
   const acknowledged = useRef(new Set<string>());
   const posting = useRef(new Set<string>());
   const historyVersion = useRef(0);
+  const [older, setOlder] = useState<'none' | 'ready' | 'loading' | 'error'>('none');
+  const loadOlder = useRef<() => void>(() => {});
+  const anchor = useRef<{ element: HTMLElement; top: number } | null>(null);
   const refreshHistory = useRef<() => void>(() => {});
   const updateOutbox = (next: Message[]) => {
     outboxRef.current = next;
@@ -898,8 +905,7 @@ function Chat({
         message.conversationId === conversationId && !messages.some((m) => m.id === message.id),
     ),
   ].sort((a, b) => a.createdAt - b.createdAt);
-  const bottom = useRef<HTMLDivElement>(null),
-    scroll = useRef<HTMLDivElement>(null),
+  const scroll = useRef<HTMLDivElement>(null),
     follow = useRef(true);
   useEffect(() => {
     setConversationId(snapshot.conversations[0]?.id ?? '');
@@ -910,7 +916,42 @@ function Chat({
     let timer: ReturnType<typeof setTimeout>;
     let loading = false;
     let again = false;
+    let cursor: string | undefined;
+    let lastTail: string | undefined;
+    let paging = false;
+    const url = `/api/conversations/${conversationId}/messages?limit=${chatPageSize}`;
+    follow.current = true;
+    anchor.current = null;
+    setOlder('none');
     setMessages([]);
+    setSyncError('');
+    const setCursor = (page: MessagePage) => {
+      cursor = page.hasMore ? page.messages[0]?.id : undefined;
+      setOlder(cursor ? 'ready' : 'none');
+    };
+    loadOlder.current = async () => {
+      if (!cursor || paging || controller.signal.aborted) return;
+      paging = true;
+      setOlder('loading');
+      const before = cursor;
+      try {
+        const page = await api<MessagePage>(
+          url + '&before=' + encodeURIComponent(before),
+          'GET',
+          undefined,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || cursor !== before) return;
+        const element = scroll.current?.querySelector<HTMLElement>('.message');
+        if (element) anchor.current = { element, top: element.getBoundingClientRect().top };
+        setCursor(page);
+        setMessages((previous) => [...page.messages, ...previous]);
+      } catch {
+        if (!controller.signal.aborted && cursor === before) setOlder('error');
+      } finally {
+        paging = false;
+      }
+    };
     async function load() {
       if (!conversationId) return;
       if (loading) {
@@ -922,18 +963,26 @@ function Chat({
       let active = true;
       const version = historyVersion.current;
       try {
-        const next = await api<Message[]>(
-          `/api/conversations/${conversationId}/messages`,
-          'GET',
-          undefined,
-          { signal: controller.signal },
-        );
+        const page = await api<MessagePage>(url, 'GET', undefined, { signal: controller.signal });
         if (controller.signal.aborted) return;
+        const next = page.messages;
         for (const message of next)
           if (outboxRef.current.some((m) => m.id === message.id))
             acknowledged.current.add(message.id);
         updateOutbox(outboxRef.current.filter((message) => !next.some((m) => m.id === message.id)));
-        if (version === historyVersion.current) setMessages(next);
+        if (version === historyVersion.current) {
+          const ids = new Set(next.map((m) => m.id));
+          // A suspended tab can miss a whole page. Restart from the newest
+          // page in that case so there is no invisible gap in the history.
+          if (!lastTail || !ids.has(lastTail)) {
+            setCursor(page);
+            setMessages(next);
+          } else {
+            // Poll only the tail and retain any history the user has opened.
+            setMessages((previous) => [...previous.filter((m) => !ids.has(m.id)), ...next]);
+          }
+          lastTail = next.at(-1)?.id;
+        }
         setSyncError('');
         active = next.some((message) => message.status === 'RUNNING');
       } catch (error) {
@@ -964,10 +1013,19 @@ function Chat({
       if (refreshHistory.current === refresh) refreshHistory.current = () => {};
     };
   }, [conversationId]);
-  useEffect(() => {
-    if (visibleMessages.length && follow.current)
-      bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [visibleMessages.map((m) => m.content + m.status).join('')]);
+  const lastMessage = visibleMessages.at(-1);
+  useLayoutEffect(() => {
+    const panel = scroll.current;
+    if (panel && anchor.current) {
+      const { element, top } = anchor.current;
+      if (element.isConnected) panel.scrollTop += element.getBoundingClientRect().top - top;
+      anchor.current = null;
+    }
+  }, [messages]);
+  useLayoutEffect(() => {
+    const panel = scroll.current;
+    if (panel && lastMessage && follow.current) panel.scrollTop = panel.scrollHeight;
+  }, [conversationId, lastMessage?.id, lastMessage?.content, lastMessage?.status]);
   const working = messages.some((m) => m.status === 'RUNNING');
   useEffect(() => {
     if (!working) return;
@@ -1069,7 +1127,14 @@ function Chat({
             executionAuthorization: authorized ? 'AUTHORIZED' : 'REQUIRES_APPROVAL',
           },
         );
-        setMessages(await api<Message[]>(`/api/conversations/${message.conversationId}/messages`));
+        const updated = await api<Message>(
+          `/api/conversations/${message.conversationId}/messages/${message.id}`,
+        );
+        if (currentConversation.current === message.conversationId) {
+          historyVersion.current++;
+          setMessages((previous) => previous.map((m) => (m.id === updated.id ? updated : m)));
+          refreshHistory.current();
+        }
       },
       authorized
         ? 'Ticket 已创建并授权，正在生成方案'
@@ -1139,7 +1204,9 @@ function Chat({
         ref={scroll}
         onScroll={() => {
           const e = scroll.current;
-          if (e) follow.current = e.scrollHeight - e.scrollTop - e.clientHeight < 120;
+          if (!e) return;
+          follow.current = e.scrollHeight - e.scrollTop - e.clientHeight < 120;
+          if (older === 'ready' && e.scrollTop < 160 && !follow.current) loadOlder.current();
         }}
       >
         {visibleMessages.length === 0 ? (
@@ -1170,6 +1237,20 @@ function Chat({
           </div>
         ) : (
           <div className="message-list">
+            {older !== 'none' && (
+              <button
+                type="button"
+                className="chat-history-more"
+                disabled={older === 'loading'}
+                onClick={() => loadOlder.current()}
+              >
+                {older === 'error'
+                  ? '加载失败，点击重试'
+                  : older === 'loading'
+                    ? '正在加载…'
+                    : '加载更早的消息'}
+              </button>
+            )}
             {visibleMessages.map((m) => (
               <article key={m.id} className={`message ${m.role}`}>
                 <div className={`message-avatar ${m.role === 'user' ? 'user-avatar' : ''}`}>
@@ -1251,7 +1332,6 @@ function Chat({
             ))}
           </div>
         )}
-        <div ref={bottom} />
       </div>
       <div className="composer-wrap">
         {syncError && (

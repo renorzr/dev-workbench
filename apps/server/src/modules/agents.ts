@@ -155,16 +155,24 @@ export class Agents {
           ...stamp(),
         })
         .run();
-    const previous = input.persistent
-      ? this.db
-          .select()
-          .from(agentThreads)
-          .where(
-            and(eq(agentThreads.projectId, input.projectId), eq(agentThreads.role, input.role)),
-          )
-          .orderBy(desc(agentThreads.createdAt))
-          .get()
-      : null;
+    const previous =
+      input.persistent && (input.role !== 'ASSISTANT' || input.conversationId)
+        ? this.db
+            .select()
+            .from(agentThreads)
+            .where(
+              and(
+                eq(agentThreads.projectId, input.projectId),
+                eq(agentThreads.role, input.role),
+                // Legacy Assistant threads may contain turns from multiple conversations.
+                input.role === 'ASSISTANT'
+                  ? eq(agentThreads.conversationId, input.conversationId!)
+                  : undefined,
+              ),
+            )
+            .orderBy(desc(agentThreads.createdAt), sql`rowid desc`)
+            .get()
+        : null;
     let output = '';
     let exportDirectory: string | undefined;
     const attached = new Map<string, string>();
@@ -282,6 +290,7 @@ export class Agents {
                 id: id(),
                 projectId: input.projectId,
                 role: input.role,
+                conversationId: input.conversationId,
                 threadId,
                 runId,
                 ...stamp(),
@@ -980,7 +989,7 @@ export class Agents {
       .select()
       .from(messages)
       .where(eq(messages.conversationId, conversationId))
-      .orderBy(desc(messages.createdAt))
+      .orderBy(desc(messages.createdAt), sql`rowid desc`)
       .limit(12)
       .all()
       .reverse();

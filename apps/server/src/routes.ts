@@ -206,13 +206,64 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
         .get(),
       '对话',
     );
-    return db
+    const { limit, before } = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(100).optional(),
+        before: z.string().min(1).optional(),
+      })
+      .parse(request.query);
+    const conversation = eq(t.messages.conversationId, c.id);
+    // Older API clients expect the entire array. Paged clients use an exclusive
+    // cursor, with SQLite insertion order breaking ties within a millisecond.
+    if (!limit && !before)
+      return db
+        .select()
+        .from(t.messages)
+        .where(conversation)
+        .orderBy(t.messages.createdAt, sql`rowid`)
+        .all();
+    const size = limit ?? 30;
+    const cursor = before
+      ? requireValue(
+          db
+            .select({ time: t.messages.createdAt, row: sql<number>`rowid` })
+            .from(t.messages)
+            .where(and(conversation, eq(t.messages.id, before)))
+            .get(),
+          '消息',
+        )
+      : null;
+    const rows = db
       .select()
       .from(t.messages)
-      .where(eq(t.messages.conversationId, c.id))
-      .orderBy(t.messages.createdAt)
+      .where(
+        and(
+          conversation,
+          cursor
+            ? sql`(${t.messages.createdAt}, rowid) < (${cursor.time}, ${cursor.row})`
+            : undefined,
+        ),
+      )
+      .orderBy(desc(t.messages.createdAt), sql`rowid desc`)
+      .limit(size + 1)
       .all();
+    return { messages: rows.slice(0, size).reverse(), hasMore: rows.length > size };
   });
+  app.get('/api/conversations/:id/messages/:messageId', async (request) =>
+    requireValue(
+      db
+        .select()
+        .from(t.messages)
+        .where(
+          and(
+            eq(t.messages.conversationId, param(request, 'id')),
+            eq(t.messages.id, param(request, 'messageId')),
+          ),
+        )
+        .get(),
+      '消息',
+    ),
+  );
   app.post('/api/conversations/:id/messages', async (request) => {
     const input = messageInput.parse(request.body);
     return w.agents.chat(param(request, 'id'), input.content, input.clientMessageId);

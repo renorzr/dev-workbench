@@ -54,17 +54,21 @@ export const conversations = sqliteTable('conversations', {
   ...base(),
   title: text('title').notNull().default('项目对话'),
 });
-export const messages = sqliteTable('messages', {
-  ...base(),
-  conversationId: text('conversation_id')
-    .notNull()
-    .references(() => conversations.id),
-  role: text('role').notNull(),
-  content: text('content').notNull(),
-  ticketDraft: text('ticket_draft', { mode: 'json' }).$type<TicketDraft>(),
-  ticketDraftBatch: text('ticket_draft_batch', { mode: 'json' }).$type<TicketDraftBatch>(),
-  status: text('status').notNull().default('COMPLETED'),
-});
+export const messages = sqliteTable(
+  'messages',
+  {
+    ...base(),
+    conversationId: text('conversation_id')
+      .notNull()
+      .references(() => conversations.id),
+    role: text('role').notNull(),
+    content: text('content').notNull(),
+    ticketDraft: text('ticket_draft', { mode: 'json' }).$type<TicketDraft>(),
+    ticketDraftBatch: text('ticket_draft_batch', { mode: 'json' }).$type<TicketDraftBatch>(),
+    status: text('status').notNull().default('COMPLETED'),
+  },
+  (t) => [index('messages_history').on(t.conversationId, t.createdAt)],
+);
 export const agents = sqliteTable(
   'agents',
   {
@@ -75,6 +79,7 @@ export const agents = sqliteTable(
   (t) => [uniqueIndex('agent_role').on(t.projectId, t.role)],
 );
 export const agentThreads = sqliteTable('agent_threads', {
+  conversationId: text('conversation_id').references(() => conversations.id),
   ...base(),
   role: text('role').$type<Role>().notNull(),
   threadId: text('thread_id').notNull(),

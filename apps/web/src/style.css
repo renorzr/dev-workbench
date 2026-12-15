@@ -738,6 +738,16 @@ select option {
   color: #647183;
   padding: 10px 1px 0;
 }
+.chat-history-more {
+  display: block;
+  margin: 0 auto;
+  padding: 6px 12px;
+  color: #91a7ba;
+  font-size: 0.76rem;
+}
+.chat-history-more:hover {
+  color: #e4edf6;
+}
 .message-list {
   padding: 9px 24px 15px;
 }
