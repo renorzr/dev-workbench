@@ -262,14 +262,11 @@ export function TicketAcceptance({
               </a>
             </p>
           )}
-          {['REVIEW', 'DONE'].includes(ticket.status) &&
+          {!busy &&
+            ['REVIEW', 'DONE'].includes(ticket.status) &&
             ((detail.resultId && detail.mainline.containsMain === false) ||
               detail.workspace.changed) && (
-              <RegressionScope
-                value={preparing ? (detail.preparation?.testScope ?? '') : testScope}
-                onChange={setTestScope}
-                disabled={busy}
-              />
+              <RegressionScope value={testScope} onChange={setTestScope} />
             )}
           <div className="mainline-actions">
             {ticket.status === 'DONE' &&

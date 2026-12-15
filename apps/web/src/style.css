@@ -4205,24 +4205,48 @@ code.execution-command {
   overflow-wrap: anywhere;
 }
 .regression-scope-control {
-  margin: 12px 0;
-  max-width: 650px;
-}
-.regression-scope-control > label {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  font-size: 0.85rem;
-}
-.regression-scope-control select {
-  width: auto;
-  max-width: 100%;
-  min-width: 180px;
-}
-.regression-scope-control > p {
+  gap: 3px;
   margin: 6px 0;
-  font-size: 0.78rem;
+}
+.regression-scope-control label.regression-scope-label {
+  flex-direction: row;
+  align-items: center;
+  white-space: nowrap;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  font-size: 0.76rem;
+}
+.regression-scope-control .regression-scope-label select[aria-label] {
+  width: auto;
+  padding: 4px 6px;
+  height: 28px;
+  font-size: inherit;
+}
+.regression-scope-control > button {
+  padding: 5px;
+  color: var(--muted);
+}
+.regression-scope-control > button:is(:hover, :focus) {
+  color: var(--accent);
+}
+.regression-scope-control > [role='tooltip'] {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  z-index: 5;
+  width: min(100%, 280px);
+  padding: 8px 10px;
+  border: 1px solid #425461;
+  border-radius: 6px;
+  background: #1e2a34;
+  color: #d2e0e6;
+  font-size: 0.75rem;
+  line-height: 1.55;
+  box-shadow: 0 4px 14px #0004;
 }
 
 .attachment-picker {
@@ -4321,10 +4345,6 @@ code.execution-command {
 
 .issue-sidebar .dependency-options label {
   margin: 4px 0;
-}
-
-.issue-sidebar .regression-scope-control select {
-  max-width: 100%;
 }
 
 .issue-sidebar .mainline-actions:empty {

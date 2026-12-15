@@ -53,12 +53,18 @@ for (const scope of ['NONE', 'MINIMAL', 'TARGETED', 'FULL'] as const) {
     expect(await select.locator('option').allTextContents()).toEqual([
       '不回归',
       '最小回归',
-      '影响范围回归（默认）',
+      '影响范围回归',
       '全量回归',
     ]);
     await select.selectOption(scope);
     if (scope === 'NONE') {
       await page.setViewportSize({ width: 390, height: 844 });
+      const control = f.panel.locator('.regression-scope-control');
+      expect((await control.boundingBox())!.height).toBeLessThanOrEqual(32);
+      await control.getByRole('button', { name: '回归范围说明' }).click();
+      await expect(control.getByRole('tooltip')).toContainText('不运行回归测试');
+      await page.keyboard.press('Escape');
+      await expect(control.getByRole('tooltip')).toBeHidden();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
         true,
       );
@@ -127,8 +133,8 @@ test('keeps the chosen range visible and locked after queued synchronization is 
   expect(changed.status()).toBe(409);
   expect((await changed.json()).error.message).toContain('回归范围已锁定');
   await page.reload();
-  await expect(f.panel.getByLabel('回归范围', { exact: true })).toHaveValue('FULL');
-  await expect(f.panel.getByLabel('回归范围', { exact: true })).toBeDisabled();
+  await expect(f.panel.getByRole('status').filter({ hasText: '回归范围：全量回归' })).toBeVisible();
+  await expect(f.panel.getByLabel('回归范围', { exact: true })).toHaveCount(0);
   expect((await (await page.request.get(`/api/actions/${action.id}`)).json()).testScope).toBe(
     'FULL',
   );

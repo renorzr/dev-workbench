@@ -96,7 +96,6 @@ export function SwitchTicketDeployment({
     <div className="deployment-switch-control">
       {candidate.mode === 'PREPARE' && (
         <RegressionScope
-          compact={compact}
           value={pending ? (pending.testScope ?? '') : testScope}
           onChange={setTestScope}
           disabled={busy || !!pending}

@@ -2245,16 +2245,15 @@ function TicketDetail({
                   发表评论仅记录讨论；提交修改意见会由 Monitor 回复并修订方案。
                   {!canRevise && '当前状态暂不能修订方案。'}
                 </p>
-                {canRevise && (
-                  <fieldset>
-                    <legend>提交修改意见时使用</legend>
+                {canRevise && feedback.trim() && (
+                  <div role="group" aria-label="提交修改意见时使用">
                     <RegressionScope
                       ticket
                       value={revisionScope}
                       onChange={setRevisionScope}
                       disabled={sending}
                     />
-                  </fieldset>
+                  </div>
                 )}
                 <AttachmentPicker
                   key={ticket.id}
@@ -3942,7 +3941,7 @@ function ActionForm({
           >
             <option value="NONE">不回归</option>
             <option value="MINIMAL">最小验证</option>
-            <option value="TARGETED">按影响范围（默认）</option>
+            <option value="TARGETED">按影响范围</option>
             <option value="FULL">全量回归</option>
           </select>
           <small>
@@ -3981,7 +3980,6 @@ function ActionForm({
             {workspaceTicketId && <TicketNumberCopy id={workspaceTicketId} />}
           </div>
         )}
-        <RegressionScope ticket value={testScope} onChange={setTestScope} disabled={busy} />
         <label className="authorization-option">
           <input
             type="checkbox"
