@@ -74,10 +74,12 @@ export function ticketTestInstructions(scope: TestScope, willDeploy: boolean) {
 - ${scopeInstructions(scope)}
 - 先列明改动、受影响模块及验证依据。返修以上次交付提交为基线，区分本轮修改和同步引入的变更。检查命令实际选集，非 FULL 时若自动退回全量则改用定向命令。仅 FULL 允许全量回归，并说明触发依据。
 - 恢复或返修先对照已有报告和工作区日志，检查源码、依赖、配置、资源及测试输入。仍适用的已通过检查不重复执行，写入 references 并注明证据及适用原因。历史参考不算本轮实测，不得替代 FULL 要求。证据不足时按本轮范围补测。
+- 仅用于列出候选测试的自动选测工具若失败，保留失败原因和替代依据到 diagnostics。仅当明确的替代检查覆盖所需范围且全部通过时，才可按实际测试结果交付。选测探测本身不列入 tests，不得隐去真实测试失败、必需检查失败或覆盖缺口。收尾复核时优先引用原运行的证据，不重做已完成的开发和素材。
 - 失败先定位并单项复测。无关文档或图集链接改动不得中断或重启已有回归。长流程仅运行本轮范围内用户明确要求的场景，优先使用有效检查点，保留明确要求的完整流程。记录耗时和重跑依据。
 - ${willDeploy ? 'Backend 会执行必需构建和站点验证，不提前重复，诊断确需时说明原因。' : '本项目不自动部署，不额外启动部署流程。'}
 - coverage 必填，scope 如实记录实际范围，reason 说明依据，covered 列实际覆盖，omitted 列未测项和原因，必需但未完成的标 required=true，references 只引用本 Ticket 可核实的历史 runId。tests 只列本轮执行，未运行的可选项放 omitted。`;
 }
+export const ticketReportError = '测试报告与 Ticket 回归范围不符或仍有失败项';
 export function validateTicketReport(report: ExecutionReport, scope: TestScope) {
   if (report.outcome !== 'COMPLETED') return report;
   const actual = report.coverage?.scope;
@@ -92,7 +94,7 @@ export function validateTicketReport(report: ExecutionReport, scope: TestScope) 
     return {
       ...report,
       outcome: 'FAILED' as const,
-      summary: '测试报告与 Ticket 回归范围不符或仍有失败项',
+      summary: ticketReportError,
       diagnostics: [
         ...report.diagnostics,
         `所选范围 ${scope}，报告范围 ${actual ?? '缺失'}。请核对证据，不重复已完成的检查。`,
@@ -142,8 +144,6 @@ export function validateActionReport(
     diagnostics: [...report.diagnostics, ...missing],
   };
 }
-// This bounds the coordinator's corrective follow-ups, not the Agent's diagnostic work or elapsed runtime.
-export const MAX_DIAGNOSTIC_FOLLOWUPS = 2;
 export function executionFileContext(options: {
   projectRoot: string;
   workspaceRoot: string;
@@ -164,7 +164,15 @@ export function executionFileContext(options: {
 - ${readOnly ? '只读任务发现缺失文件后，只报告来源和读取方式；不得创建凭证桥接。' : '优先使用现有脚本支持的配置路径或环境变量指向所需本地文件；若脚本仅按工作区相对路径加载，可在 workspaceRoot 内为必需的单个文件建立符号链接，先确认目标被 Git 忽略且不覆盖已有文件。来源只读，链接不得用于写入；需要修改的普通资源在工作区内独立生成。不复制凭证、不链接整个 .secrets、主项目目录或用户主目录。'}
 - 经上述检查确认必要文件确实不存在、不可读或现有权限无法访问时，才通过 workbench_ask_user 说明已查的路径和状态并询问；不要因工作区缺文件就要求用户重新提供已有凭证。遵守现有工具权限，不扩大沙箱或原任务授权。`;
 }
+// Shared by all turns, including chat investigations and resumed batch validation.
+export const verificationInstructions = `低内存验证规则（仅在任务已授权的检查范围内适用）：
+- 先核对变更、输入规模和可用内存。大型检查逐项串行，限制 worker 数，及时关闭浏览器、释放模型和缓存。优先复用同版本的有效产物，避免重复构建。不得缩减要求的覆盖范围或用抽样代替完整校验。
+- 验证大文件字节一致性先比大小，再逐个流式计算 SHA-256 与可信基准比对，已有同版本清单哈希可直接作基准。Git 固定成果优先用 git hash-object --no-filters 与 git rev-parse <提交>:<路径> 比较 blob ID。哈希不替代格式、语义和运行行为检查。避免整批 readFile、execFileSync 缓冲大输出或无界 Promise.all。
+- 大对象先核对字段来源，按数据契约分层比较。运行时新增或派生字段（如地形高程）与对应来源单独核验，不直接忽略。已在内存的适量数据可用 node:util 的 isDeepStrictEqual 返回布尔值，超大数组逐段核对。禁止对大对象直接 assert.deepEqual、assert.deepStrictEqual、整份序列化或生成全文差异。失败仅报字段路径、数量、哈希和少量截断样例，在生成差异前限制输出。
+- 若出现内存不足、进程被杀或差异异常膨胀，先查资源和退出原因，改用更小批次或流式算法再验证；不原样重跑、不靠增大堆上限硬跑。未完成项如实报告。`;
 export const executionInstructions = `执行与诊断规则：
+- 对当前授权目标负责，持续行动直到完成本阶段可完成的验收项。结束前逐项对照目标和证据，若还有可执行的下一步，现在就做。遇到故障主动核对现有工具、环境、日志及替代路径，不把常规决定交给用户。只有证据表明可行路径已耗尽才返回失败。不要仅提交计划或建议用户重试。
+- 严格区分本地检查与 Backend 发布后的检查。未发布的新版本不能用旧站点的 HTTP 响应判失败。Backend 负责的构建、发布、验证写入 remaining，按本轮范围完成本地部分后交给 Backend；不能宣称未完成的线上检查已通过。用户要求且配方缺失的验证须明确报告，不得跳过必需检查。
 - 测试失败、浏览器等待超时、构建错误、依赖缺失、资源加载缓慢属于需要自行定位的问题。先保留日志并继续调查、修复和复测；不要把它们直接当作用户阻塞，也不要只加长超时或反复运行同一条失败命令。
 - 浏览器加载问题应区分请求地址与响应、下载、解压/解码、建模、缓存、渲染及实际完成条件，记录进度与耗时。确认数据是否真正来自本地；使用稳定静态构建排除 HMR/并行构建干扰。不可通过禁用真实渲染、篡改页面状态或跳过必要验收制造成功。
 - 根据证据选择下一项诊断，不重复已完成的开发、测试或资源生成。用户中断、取消或撤销授权时立即遵循工作台控制。
@@ -172,13 +180,6 @@ export const executionInstructions = `执行与诊断规则：
 - BLOCKED 仅由工作台在等待用户答复或无法确认执行已停止时设置。不要用最终 BLOCKED 报告代替提问或诊断。
 - 经实际诊断仍无法完成时，可返回 FAILED，diagnostics 中必须列出观察到的证据、采取的措施、结果以及尚未解决的具体原因。没有根因时明确写未知，不把猜测当结论。未完成验收不得声称 COMPLETED；未运行测试明确标为 NOT_RUN。
 最终严格输出 JSON：outcome(COMPLETED/BLOCKED/FAILED)、summary、tests([{command,result(PASSED/FAILED/NOT_RUN),details}])、remaining(string[])、diagnostics(string[])。diagnostics 保存实际诊断证据与结果；正常完成时可为空数组。当前 Action 附带验证策略时，还须按策略填写 coverage，不得将未运行的可选测试写成已通过。`;
-export function needsDiagnosticFollowup(report: ExecutionReport, completedFollowups: number) {
-  // A live user request suspends the Turn before any final report can arrive.
-  return (
-    report.outcome === 'BLOCKED' ||
-    (report.outcome === 'FAILED' && (completedFollowups === 0 || report.diagnostics.length === 0))
-  );
-}
-export function diagnosticPrompt(round: number, report: ExecutionReport) {
-  return `第 ${round} 轮继续诊断。上一轮未完成任务，需要继续诊断或复核失败结论，不应仅因测试失败或超时而停止。保持当前任务、工作区、授权及现有修改。先核对上一轮证据，定位尚未解决的具体环节，再采取不同且有依据的措施；不要重做已完成内容或仅重复同一失败操作。确实需要用户提供必要内容时调用 workbench_ask_user。若已充分诊断而仍无法完成，返回带 diagnostics 证据的 FAILED。\n上一轮报告：${JSON.stringify(report)}`;
+export function diagnosticPrompt(round: number, report: ExecutionReport, recent = '') {
+  return `第 ${round} 轮继续诊断。上一轮未完成任务，需要继续诊断或复核失败结论，不应仅因测试失败或超时而停止。保持当前任务、工作区、授权及现有修改。先核对上一轮证据，定位尚未解决的具体环节，再采取不同且有依据的措施；不要重做已完成内容或仅重复同一失败操作。确实需要用户提供必要内容时调用 workbench_ask_user。若已充分诊断而仍无法完成，返回带 diagnostics 证据的 FAILED。\n先查明前一轮实际生效的操作，禁止重复提交、推送、付费请求等不可安全重放的操作。复用已通过且输入未变的检查，避免重复生成资源、构建和全量回归。近期证据：${recent}。上一轮报告：${promptExcerpt(JSON.stringify(report), 16000)}`;
 }

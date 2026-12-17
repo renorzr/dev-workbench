@@ -111,3 +111,36 @@ test('pauses queued development and requeues it without interrupting the current
   );
   await page.request.post(`/api/tickets/${f.ticket.id}/cancel`, { data: {} });
 });
+
+test('continues finalization from the saved report without running the developer again', async ({
+  page,
+}) => {
+  const path = await repo(root, 'finish');
+  const project = await (
+    await page.request.post('/api/projects', {
+      data: { name: '收尾', repositoryPath: path, deploymentMode: 'NONE' },
+    })
+  ).json();
+  const ticket = await (
+    await page.request.post(`/api/projects/${project.id}/tickets`, {
+      data: {
+        title: 'BROWSER_FINALIZE',
+        description: '检查收尾',
+        executionAuthorization: 'AUTHORIZED',
+      },
+    })
+  ).json();
+  await page.goto(`/projects/${project.id}/tickets/${ticket.id}`);
+  const button = page
+    .locator('.ticket-development-actions')
+    .getByRole('button', { name: '继续收尾' });
+  await expect(button).toBeVisible({ timeout: 12000 });
+  await page.getByRole('button', { name: '执行与测试', exact: true }).click();
+  await expect(page.getByText(/工作区锁仍保留/)).toBeVisible();
+  await expect(page.getByText('未能获取终端清单')).toBeVisible();
+  await button.click();
+  await expect(page.locator('.issue-meta').getByText('待验收', { exact: true })).toBeVisible({
+    timeout: 10000,
+  });
+  await expect(page.getByText(/复用已保存报告/)).toBeVisible();
+});

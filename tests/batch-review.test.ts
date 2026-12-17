@@ -217,6 +217,9 @@ it('resolves consecutive conflicts in the private batch before one regeneration 
     } else if (o.prompt.includes('验证补测：仅运行检查')) {
       phases.push('validate');
       expect(o.prompt).toContain('本次验证范围：MINIMAL');
+      expect(o.prompt).toContain('流式计算 SHA-256');
+      expect(o.prompt).toContain('禁止对大对象直接 assert.deepEqual');
+      expect(o.prompt).toContain('与对应来源单独核验');
       expect(await readFile(join(o.cwd, 'gallery'), 'utf8')).toBe('edition1\nedition2\nedition3\n');
     } else await writeFile(file, o.prompt.match(/edition[123]/)![0] + '\n');
   });
@@ -257,56 +260,65 @@ it('resolves consecutive conflicts in the private batch before one regeneration 
   }
 }, 45000);
 
-it('repairs an obsolete generated asset once after a failed build and revalidates the new commit', async () => {
-  const phases: string[] = [];
-  const f = await fixture(async (o) => {
-    if (o.role !== 'DEVELOPER') return;
-    if (o.prompt.includes('组合验证或构建失败')) {
-      phases.push('repair');
-      expect(o.prompt).toContain('gallery mismatch');
-      await writeFile(join(o.cwd, 'gallery'), 'refreshed');
-      await git(o.cwd, ['add', 'gallery']);
-    } else if (o.prompt.includes('验证补测：仅运行检查')) phases.push('check');
-  });
-  const site = await reviewSite(f.repositoryPath, f.root);
-  try {
-    const p = f.project.id;
-    const script = join(f.repositoryPath, '.workbench/local.mjs');
-    await writeFile(
-      script,
-      (await readFile(script, 'utf8')).replace(
-        "if(phase==='build'){",
-        "if(phase==='build'){if(!await access('gallery').then(()=>true,()=>false))throw Error('gallery mismatch');",
-      ),
-    );
-    await git(f.repositoryPath, ['commit', '-am', 'Require gallery']);
-    f.store.db.update(projects).set({ deploymentMode: 'AUTO' }).run();
-    for (const title of ['one', 'two'])
-      f.w.tasks.createTicket(p, {
-        title,
-        description: title,
-        executionAuthorization: 'AUTHORIZED',
-      });
-    const latest = () =>
-      f.store.db
-        .select()
-        .from(actions)
-        .all()
-        .find((a) => a.reviewBatch);
-    await until(() => ['FAILED', 'COMPLETED'].includes(latest()?.status ?? ''), 30000);
-    expect(f.w.snapshot(p).jobs.find((j) => j.targetId === latest()?.id)?.error).toBeFalsy();
-    expect(phases).toEqual(['check', 'repair', 'check']);
-    const attempts = f.store.db.select().from(deployments).all();
-    expect(attempts.map((d) => d.status)).toEqual(['FAILED', 'READY']);
-    expect(attempts[1]?.resultId).not.toBe(attempts[0]?.resultId);
-    expect(await git(f.repositoryPath, ['show', latest()!.reviewBatch!.commit + ':gallery'])).toBe(
-      'refreshed',
-    );
-  } finally {
-    await f.close();
-    await site.close();
-  }
-}, 45000);
+it.each([1, 2])(
+  'repairs %i generated assets across failed builds and revalidates each new commit',
+  async (count) => {
+    const phases: string[] = [];
+    const f = await fixture(async (o) => {
+      if (o.role !== 'DEVELOPER') return;
+      if (o.prompt.includes('组合验证或构建失败')) {
+        phases.push('repair');
+        expect(o.prompt).toContain('gallery mismatch');
+        const name =
+          phases.filter((p) => p === 'repair').length === 1 ? 'gallery' : 'gallery-index';
+        await writeFile(join(o.cwd, name), 'refreshed');
+        await git(o.cwd, ['add', name]);
+      } else if (o.prompt.includes('验证补测：仅运行检查')) phases.push('check');
+    });
+    const site = await reviewSite(f.repositoryPath, f.root);
+    try {
+      const p = f.project.id;
+      const script = join(f.repositoryPath, '.workbench/local.mjs');
+      await writeFile(
+        script,
+        (await readFile(script, 'utf8')).replace(
+          "if(phase==='build'){",
+          "if(phase==='build'){if(!await access('gallery').then(()=>true,()=>false))throw Error('gallery mismatch');" +
+            (count === 2
+              ? "if(!await access('gallery-index').then(()=>true,()=>false))throw Error('gallery mismatch index');"
+              : ''),
+        ),
+      );
+      await git(f.repositoryPath, ['commit', '-am', 'Require gallery']);
+      f.store.db.update(projects).set({ deploymentMode: 'AUTO' }).run();
+      for (const title of ['one', 'two'])
+        f.w.tasks.createTicket(p, {
+          title,
+          description: title,
+          executionAuthorization: 'AUTHORIZED',
+        });
+      const latest = () =>
+        f.store.db
+          .select()
+          .from(actions)
+          .all()
+          .find((a) => a.reviewBatch);
+      await until(() => ['FAILED', 'COMPLETED'].includes(latest()?.status ?? ''), 30000);
+      expect(f.w.snapshot(p).jobs.find((j) => j.targetId === latest()?.id)?.error).toBeFalsy();
+      expect(phases).toEqual(['check', ...Array(count).fill(['repair', 'check']).flat()]);
+      const attempts = f.store.db.select().from(deployments).all();
+      expect(attempts.map((d) => d.status)).toEqual([...Array(count).fill('FAILED'), 'READY']);
+      expect(attempts[1]?.resultId).not.toBe(attempts[0]?.resultId);
+      expect(
+        await git(f.repositoryPath, ['show', latest()!.reviewBatch!.commit + ':gallery']),
+      ).toBe('refreshed');
+    } finally {
+      await f.close();
+      await site.close();
+    }
+  },
+  45000,
+);
 
 it.each(['markers', 'unrelated'])(
   'does not publish an unsafe conflict resolution (%s)',

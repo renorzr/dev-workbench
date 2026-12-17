@@ -138,3 +138,46 @@ test('shows state-specific queue times, previews Diff without a checkbox, and ca
       await page.request.post(`/api/actions/${id}/cancel`, { data: {} });
   }
 });
+
+test('cancelling the question closes its stopped Action and removes the answer form', async ({
+  page,
+}) => {
+  const project = await (
+    await page.request.post('/api/projects', {
+      data: {
+        name: 'Question cancellation',
+        repositoryPath: await repo(root, 'interaction-cancel'),
+        deploymentMode: 'NONE',
+      },
+    })
+  ).json();
+  const action = await (
+    await page.request.post(`/api/projects/${project.id}/actions`, {
+      data: {
+        description: 'BROWSER_ENDED_ANSWER',
+        type: 'COMMAND',
+        executionMode: 'ISOLATED_WRITE',
+        testScope: 'MINIMAL',
+      },
+    })
+  ).json();
+  const snapshot = async () =>
+    (await page.request.get(`/api/projects/${project.id}/snapshot`)).json();
+  await expect
+    .poll(
+      async () =>
+        (await snapshot()).runs.find((r: { role: string }) => r.role === 'DEVELOPER')?.status,
+    )
+    .toBe('BLOCKED');
+  const question = (await snapshot()).tickets.find(
+    (ticket: { sourceActionId: string }) => ticket.sourceActionId === action.id,
+  );
+  await page.goto(`/projects/${project.id}/tickets/${question.id}`);
+  await expect(page.getByLabel('Ticket 答复')).toBeVisible();
+  await page.getByRole('button', { name: '取消提问及关联任务' }).click();
+  await expect(page.getByLabel('Ticket 答复')).toHaveCount(0);
+  const after = await snapshot();
+  expect(after.actions[0].status).toBe('CANCELLED');
+  expect(after.jobs[0]).toMatchObject({ status: 'CANCELLED', activeKey: null });
+  expect(after.tickets[0].status).toBe('CANCELLED');
+});

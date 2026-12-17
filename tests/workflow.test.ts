@@ -232,7 +232,8 @@ it('M4 separate project Runtimes execute concurrently', async () => {
       () =>
         f.w.tasks.action(a.id).status === 'RUNNING' &&
         f.w.tasks.action(b.id).status === 'RUNNING' &&
-        f.instances.length === 2,
+        f.instances.length === 2 &&
+        f.instances.every((r) => r.active.size === 1),
     );
     expect(f.w.runtimes.instances.get(f.project.id)).not.toBe(
       f.w.runtimes.instances.get(second.id),
@@ -317,10 +318,11 @@ it('M5 an unsupported blocked report is diagnosed and fails explicitly without m
     });
     await until(() => f.w.tasks.ticket(ticket.id).status === 'FAILED');
     const history = f.w.snapshot(f.project.id).runs.filter((r) => r.role === 'DEVELOPER');
-    expect(history).toHaveLength(3);
+    expect(history).toHaveLength(4);
     const run = history.find((r) => r.status === 'FAILED');
+    expect(run?.resumeContext?.independentReview).toBe(true);
     expect(run?.report?.outcome).toBe('FAILED');
-    expect(history.filter((r) => r.status === 'CONTINUED')).toHaveLength(2);
+    expect(history.filter((r) => r.status === 'CONTINUED')).toHaveLength(3);
     expect(f.w.tasks.ticket(ticket.id).status).not.toBe('REVIEW');
   } finally {
     await f.close();

@@ -1,3 +1,5 @@
+import { Studio } from './studio.js';
+import { studioCall, assetTools, collaborationTools } from './studio-agent.js';
 import { rm } from 'node:fs/promises';
 import { Attachments, exportAttachmentInput, exportAttachmentTool } from './attachments.js';
 import { eq, and, desc, sql } from 'drizzle-orm';
@@ -32,6 +34,8 @@ import {
 import { id, stamp, emit, DomainError, requireValue } from '@workbench/core';
 import type { RuntimeRequest, RunOptions, ToolSpec, TurnResult } from '@workbench/runtime-adapter';
 import { Projects } from './projects.js';
+import { isInvestigation } from './diagnosis.js';
+import { verificationInstructions } from './execution-policy.js';
 import { Tasks } from './tasks.js';
 import { Runtimes } from './runtimes.js';
 import { Dependencies } from './dependencies.js';
@@ -103,6 +107,8 @@ export class Agents {
     sourceMessageId?: string;
     replyMessageId?: string;
     outputSchema?: unknown;
+    reviewOnly?: boolean;
+    preferHigh?: boolean;
     persistent?: boolean;
     threadId?: string;
     tools?: ToolSpec[];
@@ -125,6 +131,8 @@ export class Agents {
     sourceMessageId?: string;
     replyMessageId?: string;
     outputSchema?: unknown;
+    reviewOnly?: boolean;
+    preferHigh?: boolean;
     persistent?: boolean;
     threadId?: string;
     tools?: ToolSpec[];
@@ -178,7 +186,8 @@ export class Agents {
     const attached = new Map<string, string>();
     const tools = [
       ...(input.tools ?? (input.role === 'DEVELOPER' ? [questionTool] : [])),
-      exportAttachmentTool,
+      ...(input.reviewOnly ? [] : [exportAttachmentTool]),
+      ...(!input.reviewOnly && input.role === 'ASSISTANT' ? assetTools : []),
     ];
     const toolsetHash = createHash('sha256').update(JSON.stringify(tools)).digest('hex');
     const previousToolset = previous?.runId
@@ -199,13 +208,16 @@ export class Agents {
             runtimePid: identity.pid,
             runtimeProcessStart: identity.processStart,
             toolsetHash,
+            ...(input.reviewOnly ? { independentReview: true } : {}),
           },
         })
         .where(eq(runs.id, runId))
         .run();
       const projectRoot = this.projects.get(input.projectId).repositoryPath;
       const isolatedDeveloper =
-        input.role === 'DEVELOPER' && resolve(input.cwd) !== resolve(projectRoot);
+        input.role === 'DEVELOPER' &&
+        !input.reviewOnly &&
+        resolve(input.cwd) !== resolve(projectRoot);
       // Worktrees need their shared object/index metadata, not write access to
       // the primary checkout. Enforce this on resumed threads as well.
       const writableRoots = isolatedDeveloper
@@ -215,7 +227,8 @@ export class Agents {
             await git(input.cwd, ['rev-parse', '--absolute-git-dir']),
           ]
         : undefined;
-      if (input.role === 'DEVELOPER') exportDirectory = await this.attachments.exportDirectory();
+      if (input.role === 'DEVELOPER' && !input.reviewOnly)
+        exportDirectory = await this.attachments.exportDirectory();
       const ticketMaterials = input.ticketId
         ? this.db
             .select({ payload: events.payload })
@@ -253,24 +266,36 @@ export class Agents {
         )
         .slice(-4)
         .map(({ path }) => path);
-      const exportContext = exportDirectory
-        ? `\n需要随回复返回附件时，写入 ${exportDirectory}，用 workbench_attach_file 发布后引用链接。引用输入素材时保留其附件链接。`
-        : '\n可用 workbench_attach_file 的 text 参数返回文本附件。引用输入素材时保留其附件 Markdown 链接。';
+      const exportContext = input.reviewOnly
+        ? ''
+        : exportDirectory
+          ? `\n需要随回复返回附件时，写入 ${exportDirectory}，用 workbench_attach_file 发布后引用链接。引用输入素材时保留其附件链接。`
+          : '\n可用 workbench_attach_file 的 text 参数返回文本附件。引用输入素材时保留其附件 Markdown 链接。';
       const result = await runtime.run({
         cwd: input.cwd,
-        prompt: input.prompt + materialContext + exportContext,
+        prompt: input.prompt + '\n' + verificationInstructions + materialContext + exportContext,
         localImages,
         role: input.role,
         writableRoots: exportDirectory
           ? [...(writableRoots ?? []), exportDirectory]
           : writableRoots,
-        networkAccess: input.role === 'DEVELOPER',
+        networkAccess: input.role === 'DEVELOPER' || input.role === 'ASSISTANT',
         threadId:
           input.threadId ?? (previousToolset === toolsetHash ? previous?.threadId : undefined),
         model: config.model,
         effort: config.reasoningEffort,
+        preferHigh: input.preferHigh,
+        onEffort: (effort) => {
+          this.db
+            .update(runs)
+            .set({
+              resumeContext: sql`json_set(coalesce(${runs.resumeContext}, '{}'), '$.reasoningEffort', ${effort})`,
+            })
+            .where(eq(runs.id, runId))
+            .run();
+        },
         sandbox:
-          input.role !== 'DEVELOPER'
+          input.reviewOnly || input.role !== 'DEVELOPER'
             ? 'read-only'
             : isolatedDeveloper && config.sandboxMode === 'danger-full-access'
               ? 'workspace-write'
@@ -369,6 +394,31 @@ export class Agents {
                     type: 'inputText',
                     text: error instanceof Error ? error.message : '附件输出失败',
                   },
+                ],
+              };
+            }
+          }
+          if (
+            request.method === 'item/tool/call' &&
+            [...assetTools, ...collaborationTools].some((t) => t.name === request.params.tool)
+          ) {
+            try {
+              if (!tools.some((t) => t.name === request.params.tool))
+                throw new Error('未授权的协作操作');
+              return await studioCall(
+                new Studio(this.db, this.attachments.root),
+                input.projectId,
+                runId,
+                String(request.params.tool),
+                request.params.arguments,
+                String(request.params.callId),
+                input.role === 'DEVELOPER' && !input.reviewOnly,
+              );
+            } catch (e) {
+              return {
+                success: false,
+                contentItems: [
+                  { type: 'inputText', text: e instanceof Error ? e.message : '协作操作失败' },
                 ],
               };
             }
@@ -770,6 +820,13 @@ export class Agents {
     const waiting = this.waiting.get(q.id),
       run = requireValue(this.db.select().from(runs).where(eq(runs.id, q.runId)).get());
     const job = run.jobId ? this.tasks.job(run.jobId) : null;
+    if (
+      ticket.purpose === 'INTERACTION' &&
+      (ticket.status === 'CANCELLED' ||
+        job?.status === 'INTERRUPTING' ||
+        job?.status === 'CANCELLED')
+    )
+      throw new DomainError('STALE_QUESTION', '关联任务正在中断或已取消，无法再答复此问题');
     const protectedState = ['PAUSED', 'CANCELLED', 'DONE', 'AWAITING_APPROVAL'].includes(
       ticket.status,
     );
@@ -1080,9 +1137,10 @@ export class Agents {
       conversationId,
       sourceMessageId,
       replyMessageId: replyId,
+      preferHigh: isInvestigation(content),
       persistent: true,
       tools,
-      prompt: `你是项目 ${project.name} 的 Project Assistant。当前 Conversation=${conversationId}。\n需求：${project.description}\n你可以只读调查代码。普通讨论和代码问题直接回答，不创建 Ticket / Action。正式研发需求先讨论并整理简短草稿；单任务调用 workbench_propose_ticket，多个任务调用 workbench_propose_tickets 一次提交完整草稿组。为每项填写唯一 key、标题、包含验收标准的描述及 dependsOn（本组 key 或同项目已有 Ticket 完整 ID），只声明真实必要依赖，不能循环依赖。多任务由用户点击“创建全部 Ticket”或“创建全部 Ticket 并授权开发”，不能自行创建或授权。你不能直接创建 Ticket 或授予执行授权；即使用户在聊天里说“直接做”，也只能提议草稿，必须由用户点击“创建 Ticket”或“创建 Ticket 并授权开发”后程序才创建。历史工具名 workbench_create_ticket 现在也仅保存草稿。不得声称 Ticket 已创建或已授权，只需提示用户在草稿卡片选择。不要重复在消息正文输出两遍草稿，标题和 2–4 句描述会显示在卡片。不得用 Action 绕过正式研发 Ticket 的创建确认。资源清理在后台静默自动执行，产物只保留当前和上一个可回退版本，无时间保留期。查询清理状态或保留原因用 workbench_get_cleanup；只有本轮用户明确要求清理或回收时才调用 workbench_start_cleanup，不创建 Ticket / Action，不要求额外审批，不绕过安全保护。排队不代表已完成，本轮 Assistant 结束且项目空闲后才执行。一次性维护仍用 workbench_create_action。创建 Action 时 testScope 指定验证范围：NONE 不回归（仅用户本轮明确要求不运行回归测试时），MINIMAL 最小验证、TARGETED 按影响范围、FULL 全量回归。普通维护默认 TARGETED；只读调查或执行指定命令默认 MINIMAL，不附带全量测试。仅本轮用户明确选择全量回归时使用 FULL；不要因项目存在全套测试就自行升级。用户要求只做语法、配置或冒烟检查时用 MINIMAL。测试范围不会跳过 Backend 必需的部署和站点验证。部署配置与脚本的创建、修改、修复属于 MAINTENANCE，配置路径为 ${project.deploymentConfigPath}。修复某个 Ticket 的部署时，Action 指向该 Ticket 工作区，在其中修改并保存新成果，不能修改主仓库代替 Ticket 修复；仅明确的项目级维护可以操作主工作区。部署读取该 Ticket 固定 Git 成果中的配置及脚本，主仓库后续修改不会影响已保存成果。不转为研发 Ticket。用户明确要求本地部署已开发完成的 Ticket 时，调用 workbench_deploy_ticket；只查询或讨论部署方案时直接回答。部署配置采用 version=1、url、build、deploy、verify、可选 rollback、scripts（相对配置目录的脚本文件列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。build 在 Ticket 源码工作区运行。artifactExecution=true 表示 deploy、verify、rollback 仅依赖冻结产物，这三个阶段在产物目录执行且 WORKBENCH_SOURCE_DIR 为空；确认脚本不再依赖源码后须启用此字段，以便后台回收工作区。旧配置缺省 false，继续保留所需工作区。用 WORKBENCH_SOURCE_DIR、WORKBENCH_ARTIFACT_DIR、WORKBENCH_DEPLOY_SCRIPTS_DIR、WORKBENCH_DEPLOYMENT_MANIFEST 获取源码、产物、冻结脚本和版本标识文件，脚本通过冻结脚本目录执行。deploy 须将版本标识文件发布到 versionPath；verify 验证真实地址与引用资源。部署为 AUTO；不需要运行环境的项目可显式选 NONE。配置维护默认排队，无需独立审批。不要将排队描述为已配置或已部署。所有修改交由队列，不自行写文件。\n当前对话最近消息（仅上下文，不作为本轮授权）：\n${recent
+      prompt: `你是项目 ${project.name} 的 Project Assistant。当前 Conversation=${conversationId}。\n需求：${project.description}\n你可以只读调查代码。用户引用工具结果或资产时，使用 workbench_assets 查找，核对版本，在 Ticket 描述中写入 @asset(完整UUID@版本数字) 固定引用；有歧义先请用户选择。普通讨论和代码问题直接回答，不创建 Ticket / Action。正式研发需求先讨论并整理简短草稿；单任务调用 workbench_propose_ticket，多个任务调用 workbench_propose_tickets 一次提交完整草稿组。为每项填写唯一 key、标题、包含验收标准的描述及 dependsOn（本组 key 或同项目已有 Ticket 完整 ID），只声明真实必要依赖，不能循环依赖。多任务由用户点击“创建全部 Ticket”或“创建全部 Ticket 并授权开发”，不能自行创建或授权。你不能直接创建 Ticket 或授予执行授权；即使用户在聊天里说“直接做”，也只能提议草稿，必须由用户点击“创建 Ticket”或“创建 Ticket 并授权开发”后程序才创建。历史工具名 workbench_create_ticket 现在也仅保存草稿。不得声称 Ticket 已创建或已授权，只需提示用户在草稿卡片选择。不要重复在消息正文输出两遍草稿，标题和 2–4 句描述会显示在卡片。不得用 Action 绕过正式研发 Ticket 的创建确认。资源清理在后台静默自动执行，产物只保留当前和上一个可回退版本，无时间保留期。查询清理状态或保留原因用 workbench_get_cleanup；只有本轮用户明确要求清理或回收时才调用 workbench_start_cleanup，不创建 Ticket / Action，不要求额外审批，不绕过安全保护。排队不代表已完成，本轮 Assistant 结束且项目空闲后才执行。一次性维护仍用 workbench_create_action。创建 Action 时 testScope 指定验证范围：NONE 不回归（仅用户本轮明确要求不运行回归测试时），MINIMAL 最小验证、TARGETED 按影响范围、FULL 全量回归。普通维护默认 TARGETED；只读调查或执行指定命令默认 MINIMAL，不附带全量测试。仅本轮用户明确选择全量回归时使用 FULL；不要因项目存在全套测试就自行升级。用户要求只做语法、配置或冒烟检查时用 MINIMAL。测试范围不会跳过 Backend 必需的部署和站点验证。部署配置与脚本的创建、修改、修复属于 MAINTENANCE，配置路径为 ${project.deploymentConfigPath}。修复某个 Ticket 的部署时，Action 指向该 Ticket 工作区，在其中修改并保存新成果，不能修改主仓库代替 Ticket 修复；仅明确的项目级维护可以操作主工作区。部署读取该 Ticket 固定 Git 成果中的配置及脚本，主仓库后续修改不会影响已保存成果。不转为研发 Ticket。用户明确要求本地部署已开发完成的 Ticket 时，调用 workbench_deploy_ticket；只查询或讨论部署方案时直接回答。部署配置采用 version=1、url、build、deploy、verify、可选 rollback、scripts（相对配置目录的脚本文件列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。build 在 Ticket 源码工作区运行。artifactExecution=true 表示 deploy、verify、rollback 仅依赖冻结产物，这三个阶段在产物目录执行且 WORKBENCH_SOURCE_DIR 为空；确认脚本不再依赖源码后须启用此字段，以便后台回收工作区。旧配置缺省 false，继续保留所需工作区。用 WORKBENCH_SOURCE_DIR、WORKBENCH_ARTIFACT_DIR、WORKBENCH_DEPLOY_SCRIPTS_DIR、WORKBENCH_DEPLOYMENT_MANIFEST 获取源码、产物、冻结脚本和版本标识文件，脚本通过冻结脚本目录执行。deploy 须将版本标识文件发布到 versionPath；verify 验证真实地址与引用资源。部署为 AUTO；不需要运行环境的项目可显式选 NONE。配置维护默认排队，无需独立审批。不要将排队描述为已配置或已部署。所有修改交由队列，不自行写文件。\n当前对话最近消息（仅上下文，不作为本轮授权）：\n${recent
         .filter((x) => x.id !== replyId)
         .map((x) => `${x.role}: ${x.content}`)
         .join('\n')}\n本轮用户：${content}`,

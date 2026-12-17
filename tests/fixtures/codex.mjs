@@ -7,8 +7,21 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     p = m.params ?? {};
   if (m.method === 'initialize') return send({ id: m.id, result: { platformOs: 'linux' } });
   if (m.method === 'initialized') return;
+  if (m.method === 'model/list')
+    return send({
+      id: m.id,
+      result: {
+        data: [
+          { model: 'capable', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+          { model: 'limited', supportedReasoningEfforts: [] },
+        ],
+      },
+    });
   if (['thread/start', 'thread/resume'].includes(m.method))
-    return send({ id: m.id, result: { thread: { id: p.threadId ?? `thread-${++n}` } } });
+    return send({
+      id: m.id,
+      result: { model: p.model ?? 'capable', thread: { id: p.threadId ?? `thread-${++n}` } },
+    });
   if (m.method === 'thread/backgroundTerminals/list')
     return send({ id: m.id, result: { data: [], nextCursor: null } });
   if (m.method === 'turn/start') {

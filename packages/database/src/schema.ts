@@ -446,3 +446,76 @@ export const resourceCleanupClaims = sqliteTable('resource_cleanup_claims', {
   projectId: projectId().primaryKey(),
   startedAt: integer('started_at').notNull(),
 });
+
+import type {
+  StudioTool,
+  MediaSource,
+  AssetValue,
+  WorkItem,
+  StudioSession,
+} from '../../shared/src/collaboration.js';
+export const studioAssets = sqliteTable(
+  'studio_assets',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    kind: text('kind').notNull(),
+    version: integer('version').notNull(),
+    source: text('source', { mode: 'json' }).$type<MediaSource>(),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [index('studio_project').on(t.projectId)],
+);
+export const assetVersions = sqliteTable(
+  'studio_versions',
+  {
+    assetId: text('asset_id')
+      .notNull()
+      .references(() => studioAssets.id, { onDelete: 'cascade' }),
+    version: integer('version').notNull(),
+    values: text('items', { mode: 'json' }).$type<Record<string, AssetValue>>().notNull(),
+    sessionId: text('session_id'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [uniqueIndex('asset_version').on(t.assetId, t.version)],
+);
+export const assetLinks = sqliteTable(
+  'studio_links',
+  {
+    ticketId: text('ticket_id')
+      .notNull()
+      .references(() => tickets.id, { onDelete: 'cascade' }),
+    assetId: text('asset_id')
+      .notNull()
+      .references(() => studioAssets.id, { onDelete: 'cascade' }),
+    version: integer('version').notNull(),
+  },
+  (t) => [uniqueIndex('ticket_asset').on(t.ticketId, t.assetId)],
+);
+export const collaborations = sqliteTable(
+  'collaborations',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    ticketId: text('ticket_id').references(() => tickets.id),
+    jobId: text('job_id').references(() => jobs.id),
+    runId: text('run_id'),
+    title: text('title').notNull(),
+    tool: text('tool', { mode: 'json' }).$type<StudioTool>().notNull(),
+    state: text('state').$type<StudioSession['state']>().notNull(),
+    revision: integer('revision').notNull(),
+    items: text('items', { mode: 'json' }).$type<WorkItem[]>().notNull(),
+    versions: text('versions', { mode: 'json' }).$type<Record<string, number>>().notNull(),
+    summary: text('summary').notNull(),
+    ...timestamps(),
+  },
+  (t) => [
+    index('collab_project').on(t.projectId, t.state),
+    index('collab_job').on(t.jobId, t.state),
+  ],
+);

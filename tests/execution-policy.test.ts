@@ -121,32 +121,36 @@ it('an unsupported BLOCKED report continues diagnosis in the same authorized Job
   }
 });
 
-it('a failed report without diagnosis gets a follow-up; an evidenced failure stops as FAILED and is not requeued', async () => {
+it('stalled diagnostics are independently reviewed and do not requeue after an evidenced stop', async () => {
   const f = await fixture();
   try {
     const script = await scripted(f, async (options, round, finish) =>
       finish(
-        round === 0
-          ? { ...timeoutReport, outcome: 'FAILED' }
-          : {
-              ...timeoutReport,
-              outcome: 'FAILED',
-              diagnostics: [
-                '请求均返回 200；缓存事务始终未提交；尝试清空临时浏览器缓存后仍可复现，尚未定位事务等待原因。',
-              ],
-            },
+        options.sandbox === 'read-only'
+          ? { decision: 'STOP', evidence: '故障固定，环境无可用替代路径', nextStep: '' }
+          : round === 0
+            ? { ...timeoutReport, outcome: 'FAILED' }
+            : {
+                ...timeoutReport,
+                outcome: 'FAILED',
+                diagnostics: [
+                  '请求均返回 200；缓存事务始终未提交；尝试清空临时浏览器缓存后仍可复现，尚未定位事务等待原因。',
+                ],
+              },
       ),
     );
     const ticket = create(f);
     await until(() => f.w.tasks.ticket(ticket.id).status === 'FAILED');
-    expect(script.count()).toBe(2);
+    expect(script.count()).toBe(5);
     const all = history(f, ticket.id);
     expect(all[1]?.report?.diagnostics).toHaveLength(1);
+    expect(all.at(-1)?.report?.summary).toContain('独立复核');
+    expect(all.at(-1)?.threadId).not.toBe(all[0]?.threadId);
     const job = f.store.db.select().from(jobs).get()!;
     expect(job.activeKey).toBeNull();
     f.w.scheduler.pump(f.project.id);
     await new Promise((r) => setTimeout(r, 50));
-    expect(script.count()).toBe(2);
+    expect(script.count()).toBe(5);
     expect(f.store.db.select().from(projectClaims).all()).toHaveLength(0);
   } finally {
     await f.close();
@@ -331,6 +335,302 @@ it('a persisted unanswered question remains BLOCKED even if the original Turn ha
       code: 'ANSWER_REQUIRED',
     });
     expect(history(f, ticket.id)[0]?.resumeContext?.snapshot).toBeDefined();
+  } finally {
+    await f.close();
+  }
+});
+
+it('preserves the report and claim on a failed list and reuses only unchanged work after clearance', async () => {
+  const f = await fixture();
+  try {
+    const script = await scripted(f, async (options, round, finish) => {
+      await writeFile(join(options.cwd, 'result.txt'), 'done');
+      return finish(completed);
+    });
+    script.runtime.backgroundProcesses = async () => {
+      throw new Error('list failed');
+    };
+    const ticket = create(f);
+    await until(() => f.w.tasks.ticket(ticket.id).status === 'BLOCKED');
+    const [run] = history(f, ticket.id);
+    const job = f.w.snapshot(f.project.id).jobs.find((j) => j.id === run!.jobId)!;
+    expect(job).toMatchObject({ lockHeld: true, finalizeRunId: run!.id });
+    expect(run!.resumeContext?.snapshot).toBeTruthy();
+    await expect(
+      f.w.scheduler.resume(f.project.id, job.id, false, false, run!.id),
+    ).rejects.toMatchObject({ code: 'BACKGROUND_ACTIVE' });
+    script.runtime.backgroundProcesses = async () => [];
+    await f.w.scheduler.resume(f.project.id, job.id, false, false, run!.id);
+    await until(() => f.w.tasks.ticket(ticket.id).status === 'REVIEW');
+    expect(script.count()).toBe(1);
+    expect(history(f, ticket.id).at(-1)?.report?.summary).toBe(completed.summary);
+    expect(f.store.db.select().from(locks).all()).toHaveLength(0);
+    await expect(
+      f.w.scheduler.resume(f.project.id, job.id, false, false, run!.id),
+    ).rejects.toThrow();
+  } finally {
+    await f.close();
+  }
+});
+
+it('requires review and targeted verification when cleanup changes the workspace', async () => {
+  const f = await fixture();
+  try {
+    let cwd = '';
+    const script = await scripted(f, async (options, round, finish) => {
+      cwd = options.cwd;
+      if (round === 0) await writeFile(join(cwd, 'result.txt'), 'done');
+      else expect(options.prompt).toContain('仅继续收尾');
+      return finish(completed);
+    });
+    let calls = 0;
+    script.runtime.backgroundProcesses = async () => {
+      if (++calls === 1) return ['unknown'];
+      if (calls === 2) await writeFile(join(cwd, 'result.txt'), 'changed');
+      return [];
+    };
+    const ticket = create(f);
+    await until(() => f.w.tasks.ticket(ticket.id).status === 'BLOCKED');
+    const [run] = history(f, ticket.id);
+    expect(run!.resumeContext?.cleanup).toMatchObject({ state: 'CHANGED' });
+    await expect(
+      f.w.scheduler.resume(f.project.id, run!.jobId!, false, false, run!.id),
+    ).rejects.toMatchObject({ code: 'WORKSPACE_CHANGED' });
+    await f.w.scheduler.resume(f.project.id, run!.jobId!, true, false, run!.id);
+    await until(() => f.w.tasks.ticket(ticket.id).status === 'REVIEW');
+    expect(script.count()).toBe(2);
+  } finally {
+    await f.close();
+  }
+});
+
+it('terminates only registered temporary terminals from this turn and records sanitized diagnostics', async () => {
+  const f = await fixture();
+  try {
+    let pending: unknown[] = [];
+    const script = await scripted(f, async (options, round, finish) => {
+      const result = finish(completed);
+      const item = {
+        type: 'commandExecution',
+        id: 'item',
+        processId: '99',
+        cwd: options.cwd,
+        command: "/bin/bash -lc 'date; WORKBENCH_TEMPORARY=1 bash qa/end --password secret'",
+      };
+      options.onEvent({
+        method: 'item/started',
+        params: { threadId: result.threadId, turnId: result.turnId, item },
+      });
+      pending = [
+        { ...item, itemId: item.id, osPid: 9876 },
+        { ...item, itemId: 'unrelated', processId: '7', osPid: 55 },
+      ];
+      return result;
+    });
+    const stopped: string[] = [];
+    script.runtime.backgroundProcesses = async () => pending;
+    script.runtime.terminateBackgroundProcess = async (_, pid) => {
+      stopped.push(pid);
+      pending = pending.slice(1);
+      return true;
+    };
+    const ticket = create(f);
+    await until(() => f.w.tasks.ticket(ticket.id).status === 'BLOCKED', 16000);
+    const cleanup = history(f, ticket.id)[0]!.resumeContext?.cleanup;
+    expect(stopped).toEqual(['99']);
+    expect(cleanup).toMatchObject({
+      state: 'BLOCKED',
+      processes: [
+        { pid: 9876, command: 'bash qa/end …', result: 'TERMINATED' },
+        { pid: 55, result: 'PROTECTED' },
+      ],
+    });
+    expect(JSON.stringify(cleanup)).not.toContain('secret');
+  } finally {
+    await f.close();
+  }
+}, 20000);
+
+it('accepts a legacy cleanup failure only after diff review, with no automatic redevelopment', async () => {
+  const f = await fixture();
+  try {
+    const script = await scripted(f, async (options, round, finish) => {
+      if (!round) await writeFile(join(options.cwd, 'result.txt'), 'old');
+      else expect(options.prompt).toContain('仅继续收尾');
+      return finish(completed);
+    });
+    script.runtime.backgroundProcesses = async () => {
+      throw new Error('offline');
+    };
+    const t = create(f);
+    await until(() => f.w.tasks.ticket(t.id).status === 'BLOCKED');
+    const r = history(f, t.id)[0]!;
+    const failed = {
+      status: 'FAILED' as const,
+      error: '任务仍有后台进程，保留工作区锁；请停止 Runtime 后核验恢复',
+    };
+    f.store.db
+      .update(runs)
+      .set({ ...failed, resumeContext: { runtimeInstanceId: script.runtime.instanceId } })
+      .where(eq(runs.id, r.id))
+      .run();
+    f.store.db
+      .update(jobs)
+      .set({ ...failed, activeKey: null })
+      .where(eq(jobs.id, r.jobId!))
+      .run();
+    f.store.db.update(tickets).set({ status: 'FAILED' }).where(eq(tickets.id, t.id)).run();
+    f.store.db.delete(locks).run();
+    f.store.db.delete(projectClaims).run();
+    script.runtime.backgroundProcesses = async () => [];
+    const job = f.w.snapshot(f.project.id).jobs.find((j) => j.id === r.jobId)!;
+    expect(job).toMatchObject({ finalizeRunId: r.id, lockHeld: false });
+    expect(job.error).not.toContain('保留工作区锁');
+    await expect(
+      f.w.scheduler.resume(f.project.id, job.id, false, false, r.id),
+    ).rejects.toMatchObject({ code: 'RECOVERY_REVIEW_REQUIRED' });
+    await f.w.scheduler.resume(f.project.id, job.id, true, false, r.id);
+    await until(() => f.w.tasks.ticket(t.id).status === 'REVIEW');
+    expect(script.count()).toEqual(2);
+  } finally {
+    await f.close();
+  }
+});
+
+it('continues automatically after a temporary command disappears and releases its lock', async () => {
+  const f = await fixture();
+  try {
+    const script = await scripted(f, async (options, round, finish) => {
+      await writeFile(join(options.cwd, 'result.txt'), 'ready');
+      return finish(completed);
+    });
+    let queries = 0;
+    script.runtime.backgroundProcesses = async () =>
+      ++queries === 1 ? [{ itemId: 'old', processId: '4', command: 'sleep 1', cwd: f.root }] : [];
+    const t = create(f);
+    await until(() => f.w.tasks.ticket(t.id).status === 'REVIEW');
+    expect(script.count()).toBe(1);
+    expect(history(f, t.id)[0]?.resumeContext?.cleanup).toMatchObject({
+      state: 'CLEARED',
+      processes: [{ result: 'EXITED' }],
+    });
+    expect(f.store.db.select().from(locks).all()).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+});
+
+it('reviews evidence after a rejected pure replay without bypassing the test gate', async () => {
+  const f = await fixture();
+  try {
+    const script = await scripted(f, async (options, round, finish) => {
+      if (round === 0) {
+        await writeFile(join(options.cwd, 'result.txt'), 'done');
+        return finish({
+          ...completed,
+          tests: [
+            ...completed.tests,
+            { command: 'test:impact --list', result: 'FAILED', details: 'unknown file' },
+          ],
+        });
+      }
+      expect(options.prompt).toContain('仅继续收尾');
+      expect(options.prompt).toContain('原报告未通过验证策略');
+      expect(options.prompt).toContain('test:impact --list');
+      return finish(completed);
+    });
+    script.runtime.backgroundProcesses = async () => {
+      throw new Error('offline');
+    };
+    const ticket = create(f);
+    await until(() => f.w.tasks.ticket(ticket.id).status === 'BLOCKED');
+    const original = history(f, ticket.id)[0]!;
+    script.runtime.backgroundProcesses = async () => [];
+    const finish = (runId: string) =>
+      f.w.scheduler.resume(f.project.id, original.jobId!, false, false, runId);
+    await finish(original.id);
+    await until(() => f.w.tasks.ticket(ticket.id).status === 'REVIEW');
+    expect(script.count()).toBe(2);
+    const review = history(f, ticket.id);
+    expect(review[1]?.status).toBe('CONTINUED');
+    expect(review[1]?.report?.tests).toContainEqual(expect.objectContaining({ result: 'FAILED' }));
+    expect(review[2]?.report?.outcome).toBe('COMPLETED');
+  } finally {
+    await f.close();
+  }
+});
+
+it('continues beyond two failures with new evidence and keeps the worktree and passed checks', async () => {
+  const f = await fixture();
+  try {
+    const script = await scripted(f, async (o, n, finish) => {
+      if (n > 0) {
+        expect(o.preferHigh).toBe(true);
+        expect(o.prompt).toContain('check-alpha');
+      }
+      if (n === 4) return finish(completed);
+      return finish({
+        ...timeoutReport,
+        outcome: 'FAILED',
+        diagnostics: ['new evidence ' + ['cache', 'server', 'shader', 'renderer'][n]],
+        tests: [
+          ...timeoutReport.tests,
+          { command: 'check-alpha', result: 'PASSED', details: 'ok' },
+        ],
+      });
+    });
+    const t = create(f);
+    await until(() => f.w.tasks.ticket(t.id).status === 'REVIEW');
+    expect(script.count()).toBe(5);
+    expect(new Set(history(f, t.id).map((r) => r.threadId)).size).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+it('runs a fresh read-only review and gives its next step back to the original authorized task', async () => {
+  const f = await fixture();
+  try {
+    const script = await scripted(f, async (o, n, finish) => {
+      if (n < 3) return finish({ ...timeoutReport, outcome: 'FAILED', diagnostics: ['unchanged'] });
+      if (n === 3) {
+        expect(o.threadId).toBeUndefined();
+        expect(o.sandbox).toBe('read-only');
+        expect(o.tools).toEqual([]);
+        expect(o.prompt).toContain('独立只读失败复核');
+        return finish({ decision: 'CONTINUE', evidence: '有可用日志', nextStep: '检查缓存索引' });
+      }
+      expect(o.prompt).toContain('检查缓存索引');
+      expect(o.sandbox).toBe('workspace-write');
+      expect(o.tools?.map((t) => t.name)).toContain('workbench_ask_user');
+      return finish(completed);
+    });
+    const t = create(f);
+    await until(() => f.w.tasks.ticket(t.id).status === 'REVIEW');
+    expect(script.count()).toBe(5);
+    expect(f.w.snapshot(f.project.id).locks).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+});
+
+it('recovers a truncated final response without starting a new worktree', async () => {
+  const f = await fixture();
+  try {
+    const script = await scripted(f, async (o, n, finish) => {
+      if (!n)
+        return {
+          ...finish({}),
+          status: 'failed',
+          error: { message: 'Incomplete response: max_output_tokens' },
+        };
+      expect(o.prompt).toContain('仅补齐简短报告');
+      return finish(completed);
+    });
+    const t = create(f);
+    await until(() => f.w.tasks.ticket(t.id).status === 'REVIEW');
+    expect(script.count()).toBe(2);
+    expect(new Set(history(f, t.id).map((r) => r.workspaceId)).size).toBe(1);
   } finally {
     await f.close();
   }

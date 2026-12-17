@@ -1,3 +1,18 @@
+import { collaborations } from '@workbench/database';
+import { Studio, waiting, activeSession } from './studio.js';
+import {
+  assetContext,
+  cooperationInstructions,
+  collaborationTools,
+  assetTools,
+} from './studio-agent.js';
+import {
+  Diagnosis,
+  isInvestigation,
+  reviewPrompt,
+  reviewOutput,
+  reviewSchema,
+} from './diagnosis.js';
 import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 import {
   jobs,
@@ -25,10 +40,8 @@ import { Projects } from './projects.js';
 import { Tasks } from './tasks.js';
 import { Agents, questionTool } from './agents.js';
 import {
-  MAX_DIAGNOSTIC_FOLLOWUPS,
   executionInstructions,
   executionFileContext,
-  needsDiagnosticFollowup,
   diagnosticPrompt,
   actionTestInstructions,
   ticketTestInstructions,
@@ -39,7 +52,18 @@ import {
   type ExecutionReport,
 } from './execution-policy.js';
 import { Runtimes } from './runtimes.js';
-import { RuntimeUnavailableError } from '@workbench/runtime-adapter';
+import {
+  CleanupBlocked,
+  completedReport,
+  rejectedReplay,
+  settleTerminals,
+} from './finalization.js';
+import type { CleanupRecord } from '@workbench/shared';
+import {
+  processGroupMembers,
+  processStart,
+  RuntimeUnavailableError,
+} from '@workbench/runtime-adapter';
 import {
   addWorktree,
   gitSnapshot,
@@ -55,6 +79,14 @@ import type { Acceptances } from './acceptances.js';
 import type { ResourceCleanup } from './resource-cleanup.js';
 import { BatchReview } from './batch-review.js';
 import { Preparations } from './preparations.js';
+
+function parseReport(text: string): unknown {
+  try {
+    return JSON.parse(text.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, ''));
+  } catch {
+    return null;
+  }
+}
 
 export class Scheduler {
   private active = new Map<string, Promise<void>>();
@@ -129,6 +161,22 @@ export class Scheduler {
                   ),
                 )
                 .get())
+          )
+            return false;
+          if (
+            j.workspaceId &&
+            j.executionMode !== 'READ_ONLY' &&
+            tx
+              .select({ id: jobs.id })
+              .from(jobs)
+              .where(
+                and(
+                  eq(jobs.workspaceId, j.workspaceId),
+                  eq(jobs.status, 'PAUSED'),
+                  eq(jobs.error, waiting),
+                ),
+              )
+              .get()
           )
             return false;
           if (j.jobType !== 'TICKET') return true;
@@ -240,6 +288,54 @@ export class Scheduler {
         return;
       }
       await this.queueAnsweredQuestions(projectId);
+      if (
+        !this.db.select().from(projectClaims).where(eq(projectClaims.projectId, projectId)).get()
+      ) {
+        const ready = this.db
+          .select()
+          .from(jobs)
+          .where(
+            and(eq(jobs.projectId, projectId), eq(jobs.status, 'PAUSED'), eq(jobs.error, waiting)),
+          )
+          .all();
+        for (const j of ready) {
+          if (
+            this.active.has(j.id) ||
+            this.db
+              .select({ id: collaborations.id })
+              .from(collaborations)
+              .where(activeSession(j.id))
+              .get()
+          )
+            continue;
+          if (
+            !this.db
+              .select({ id: collaborations.id })
+              .from(collaborations)
+              .where(and(eq(collaborations.jobId, j.id), eq(collaborations.state, 'SUBMITTED')))
+              .get()
+          )
+            continue;
+          try {
+            await this.resume(projectId, j.id);
+          } catch (e) {
+            if (e instanceof DomainError && ['PROJECT_BUSY', 'STILL_ACTIVE'].includes(e.code))
+              continue;
+            this.db
+              .update(jobs)
+              .set({
+                error: '协作已提交，恢复前需核对：' + (e instanceof Error ? e.message : String(e)),
+                updatedAt: Date.now(),
+              })
+              .where(and(eq(jobs.id, j.id), eq(jobs.status, 'PAUSED')))
+              .run();
+            emit(this.db, projectId, 'collaboration.resume_blocked', {
+              jobId: j.id,
+              ticketId: j.targetId,
+            });
+          }
+        }
+      }
       if (
         !this.db.select().from(projectClaims).where(eq(projectClaims.projectId, projectId)).get()
       ) {
@@ -494,6 +590,81 @@ export class Scheduler {
     db.delete(projectClaims).where(eq(projectClaims.jobId, job.id)).run();
     emit(db, job.projectId, 'workspace.unlocked', { jobId: job.id });
   }
+  private saveContext(runId: string, patch: Record<string, unknown>) {
+    const context = this.db
+      .select({ value: runs.resumeContext })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .get()?.value;
+    this.db
+      .update(runs)
+      .set({ resumeContext: { ...context, ...patch }, updatedAt: Date.now() })
+      .where(eq(runs.id, runId))
+      .run();
+  }
+
+  private async checkTerminals(
+    runId: string,
+    workspace: Workspace,
+    threadId: string,
+    completed: boolean,
+    attachments: string[],
+  ) {
+    const run = requireValue(this.db.select().from(runs).where(eq(runs.id, runId)).get());
+    const runtime = this.runtimes.instances.get(run.projectId);
+    const pending =
+      runtime && runtime.instanceId === run.resumeContext?.runtimeInstanceId
+        ? await runtime.backgroundProcesses(threadId).catch(() => null)
+        : null;
+    if (pending?.length === 0) return;
+    const save = (cleanup: CleanupRecord) => {
+      this.saveContext(runId, { cleanup });
+      emit(this.db, run.projectId, 'run.updated', { runId, cleanup: cleanup.state });
+    };
+    this.saveContext(runId, { finalizePending: completed, finalizeAttachments: attachments });
+    const before = await gitSnapshot(workspace.path).catch(() => null);
+    this.saveContext(runId, { snapshot: before });
+    if (!runtime || !pending) {
+      save({ state: 'BLOCKED', checkedAt: Date.now(), processes: [] });
+      throw new CleanupBlocked('无法确认后台进程状态，已保留执行记录');
+    }
+    let record: CleanupRecord | undefined;
+    await settleTerminals(this.db, run, workspace.path, runtime, threadId, pending, (value) => {
+      record = value;
+      save(value);
+    });
+    if (!before || !sameSnapshot(before, await gitSnapshot(workspace.path).catch(() => null))) {
+      save({ ...record!, state: 'CHANGED' });
+      throw new CleanupBlocked('后台进程退出后工作区发生变化或快照不可用，请核对差异并补验');
+    }
+    this.saveContext(runId, { finalizePending: false });
+  }
+
+  private async verifyStopped(run: Run) {
+    const cleanup = run.resumeContext?.cleanup as CleanupRecord | undefined;
+    for (const row of cleanup?.processes ?? []) {
+      if (
+        row.pid &&
+        !['EXITED', 'TERMINATED'].includes(row.result) &&
+        (await processStart(row.pid))
+      )
+        throw new DomainError('BACKGROUND_ACTIVE', '原后台进程 PID 仍存在，请核对执行记录');
+    }
+    const runtime = this.runtimes.instances.get(run.projectId);
+    if (runtime && runtime.instanceId === run.resumeContext?.runtimeInstanceId && run.threadId) {
+      const remaining = await runtime.backgroundProcesses(run.threadId).catch(() => null);
+      if (remaining?.length === 0) return;
+    } else {
+      const pid = run.resumeContext?.runtimePid;
+      if (typeof pid === 'number' && pid > 0 && !(await processGroupMembers(pid)).length) return;
+      if (!pid && !this.runtimes.config(run.projectId).pid && !runtime) return;
+    }
+    throw new DomainError(
+      'BACKGROUND_ACTIVE',
+      '后台进程仍在运行或无法确认已退出，请先核对执行记录并结束对应进程',
+    );
+  }
+
   private async execute(job: Job, initialRun: Run) {
     let run = initialRun;
     let workspace: Workspace | undefined, lease: NodeJS.Timeout | undefined;
@@ -592,6 +763,12 @@ export class Scheduler {
       const previous = run.previousRunId
         ? this.db.select().from(runs).where(eq(runs.id, run.previousRunId)).get()
         : null;
+      if (
+        previous?.jobId === job.id &&
+        previous.resumeContext?.collaborationWait &&
+        !sameSnapshot(snapshot, previous.resumeContext.confirmedSnapshot)
+      )
+        throw new DomainError('WORKSPACE_CHANGED', '协作任务排队期间工作区发生变化');
       let syncInstructions = '';
       if (ticket && previous?.jobId === job.id && previous.resumeContext?.syncOnResume) {
         const project = this.projectManager.get(job.projectId);
@@ -664,9 +841,61 @@ export class Scheduler {
         .join(
           '; ',
         )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${ticketPolicy && !ticketPolicy.willDeploy ? '本项目不自动部署。' : testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback（verify 和 rollback 各自可显式设为布尔值 false，测试环境按要求关闭后不得补跑 HTTPS 探测或回滚）、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。按配方决定是否验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${syncInstructions}${answerContext}\n${executionInstructions}${ticketPolicy ? '\n' + evidence + '\n' + ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? '\n' + actionTestInstructions(testPolicy) : ''}`;
-      let prompt = basePrompt;
+      const finalize =
+        previous?.jobId === job.id && previous.resumeContext?.finalizeRequested === true
+          ? previous
+          : null;
+      const replay = finalize && completedReport(finalize);
+      const recheck =
+        !!finalize && (rejectedReplay(finalize) || finalize.resumeContext?.revalidate === true);
+      if (
+        finalize &&
+        (!replay ||
+          !sameSnapshot(snapshot, finalize.resumeContext?.confirmedSnapshot) ||
+          finalize.workspaceId !== workspace.id ||
+          finalize.planId !== run.planId ||
+          (await git(workspace.path, ['symbolic-ref', '--short', 'HEAD'])) !== workspace.branch)
+      ) {
+        throw new DomainError('WORKSPACE_CHANGED', '排队期间工作区或方案发生变化，未复用原报告');
+      }
+      if (finalize) this.saveContext(run.id, { finalizedFrom: finalize.id, revalidate: recheck });
+      const canCollaborate = !!ticket && !finalize && job.executionMode !== 'READ_ONLY';
+      const studio = new Studio(this.db, this.root);
+      const studioContext = canCollaborate
+        ? '\n' +
+          cooperationInstructions +
+          assetContext(studio, job.projectId, job.targetId) +
+          '\n可用工具：' +
+          JSON.stringify(
+            (
+              await studio.library(workspace.path, studio.project(job.projectId).repositoryPath)
+            ).tools.map(({ id, name, description }) => ({ id, name, description })),
+          )
+        : '';
+      const taskPrompt = finalize
+        ? `仅继续收尾，禁止重新开发、修改源码、合并、部署或重新制作素材。检查已有成果和 Git Diff，按原授权范围仅补验受影响部分，报告本次实测结果；无法确认时报告失败。任务：${target.description}\n${fileContext}\n${executionInstructions}\n${ticketPolicy ? ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? actionTestInstructions(testPolicy) : ''}\n原报告仅供参考（原运行 ${finalize?.resumeContext?.finalizedFrom ?? finalize?.id}）。${finalize && rejectedReplay(finalize) ? '原报告未通过验证策略。逐项核对失败记录、替代检查和覆盖证据，保留原失败原因；必需检查仍有失败或缺口时不得交付。' : ''}${JSON.stringify(replay).slice(0, 16000)}`
+        : basePrompt + studioContext;
+      const diagnosis = new Diagnosis();
+      const complex =
+        !!action?.reviewBatch ||
+        !!action?.integrationContext ||
+        (ticketPolicy ?? testPolicy)?.scope === 'FULL' ||
+        (plan?.steps?.length ?? 0) >= 5 ||
+        previous?.status === 'FAILED' ||
+        isInvestigation(target.description);
+      let prompt = taskPrompt;
+      let pendingReview:
+        | { report: ExecutionReport; snapshot: string; threadId?: string; instructions: string }
+        | undefined;
+      let lastDelivery: { id: string; report: ExecutionReport; snapshot: string } | undefined;
+      let guidance = '';
+      let exhausted = false;
       for (let round = 0; ; round++) {
         if (this.closing) throw new Error('工作台正在关闭，停止执行');
+        if (this.tasks.job(job.id).status === 'INTERRUPTING') {
+          await this.paused(job, run, workspace);
+          return;
+        }
         const batch = action?.reviewBatch ? this.tasks.action(action.id).reviewBatch : null;
         const stage = batch?.step;
         if (batch) {
@@ -675,44 +904,217 @@ export class Scheduler {
             ? `你是集成 Developer，任务 ${job.id} (ACTION)。不得操作工作台数据库或调度，不创建子 Agent。\n${fileContext}\n${executionInstructions}\n${instructions}\n本次验证范围：NONE（仅此准备阶段，后续按原范围验证）。coverage.scope 填 NONE，如实记录准备工作，tests 不包含后续阶段的检查。`
             : basePrompt + '\n' + instructions;
         }
-        started = true;
-        const result = await this.agents.invoke({
-          projectId: job.projectId,
-          role: job.executionMode === 'READ_ONLY' ? 'ASSISTANT' : 'DEVELOPER',
-          runId: run.id,
-          ticketId: job.jobType === 'TICKET' ? job.targetId : undefined,
-          cwd: workspace.path,
-          // Each integration phase has a new temporary attachment mount.
-          threadId: batch ? undefined : (run.threadId ?? undefined),
-          tools: [questionTool],
-          outputSchema: executionOutputSchema(!!testPolicy || !!ticketPolicy),
-          prompt,
-        });
+        const reviewing = !!pendingReview;
+        if (pendingReview)
+          prompt = reviewPrompt(
+            JSON.stringify({
+              goal: target.description,
+              plan,
+              scope: ticketPolicy ?? testPolicy,
+              finalizeOnly: !!finalize,
+              stage: stage?.kind,
+              readOnly: job.executionMode === 'READ_ONLY',
+            }),
+            pendingReview.report,
+            diagnosis.recent,
+          );
+        else if (guidance) {
+          prompt += '\n' + guidance;
+          guidance = '';
+        }
+        const reuse = round === 0 && finalize && replay && !recheck;
+        started = !reuse;
+        if (reuse)
+          this.db
+            .update(runs)
+            .set({ output: finalize.output, updatedAt: Date.now() })
+            .where(eq(runs.id, run.id))
+            .run();
+        const result = reuse
+          ? {
+              text: finalize.output,
+              status: 'completed',
+              error: null,
+              threadId: '',
+              attachments:
+                (finalize.resumeContext?.finalizeAttachments as string[] | undefined) ?? [],
+            }
+          : await this.agents.invoke({
+              projectId: job.projectId,
+              role: job.executionMode === 'READ_ONLY' ? 'ASSISTANT' : 'DEVELOPER',
+              runId: run.id,
+              ticketId: job.jobType === 'TICKET' ? job.targetId : undefined,
+              cwd: workspace.path,
+              // Each integration phase has a new temporary attachment mount.
+              threadId: batch || reviewing ? undefined : (run.threadId ?? undefined),
+              tools: reviewing
+                ? []
+                : [questionTool, ...(canCollaborate ? [...assetTools, ...collaborationTools] : [])],
+              reviewOnly: reviewing,
+              preferHigh: complex || round > 0 || recheck,
+              outputSchema: reviewing
+                ? reviewOutput
+                : executionOutputSchema(!!testPolicy || !!ticketPolicy),
+              prompt:
+                prompt +
+                '\n仅限本轮结束即可销毁的临时测试服务，请先单独完成准备步骤，再用独立终端命令 WORKBENCH_TEMPORARY=1 bash 脚本路径 前台启动，不要与其他命令混写。此标记授权工作台在本轮结束后终止该终端。持久预览和共享服务禁止使用此标记。',
+            });
         const currentAfter = this.tasks.job(job.id);
         if (result.status === 'interrupted' || currentAfter.status === 'INTERRUPTING') {
-          await this.runtimes.stop(job.projectId);
+          if (this.cancelling.has(job.id) && this.tasks.interactionForJob(job.id)) {
+            // The turn has returned. Check this thread without stopping unrelated work.
+            await this.checkTerminals(run.id, workspace, result.threadId, false, []);
+          } else await this.runtimes.stop(job.projectId);
           await this.paused(job, run, workspace);
           return;
         }
-        const runtime = this.runtimes.instances.get(job.projectId);
-        if (!runtime) throw new Error('Runtime 状态不确定，保留工作区锁');
-        const remaining = await runtime.backgroundProcesses(result.threadId);
-        if (remaining.length)
-          throw new Error('任务仍有后台进程，保留工作区锁；请停止 Runtime 后核验恢复');
-        if (result.status !== 'completed')
+        if (!reuse)
+          await this.checkTerminals(
+            run.id,
+            workspace,
+            result.threadId,
+            result.status === 'completed',
+            result.attachments,
+          );
+        if (this.tasks.job(job.id).status === 'INTERRUPTING') {
+          await this.paused(job, run, workspace);
+          return;
+        }
+        const truncated =
+          result.status !== 'completed' &&
+          /max_output_tokens/.test(JSON.stringify(result.error) ?? '');
+        if (result.status !== 'completed' && !truncated)
           throw new Error(result.error ? JSON.stringify(result.error) : '执行未成功完成');
         const after = await gitSnapshot(workspace.path);
-        let report = executionReportSchema.parse(
-          JSON.parse(result.text.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')),
-        );
-        report.summary = appendAttachments(report.summary, result.attachments.join('\n'));
-        report = ticketPolicy
-          ? validateTicketReport(report, ticketPolicy.scope)
-          : validateActionReport(
+        if (
+          canCollaborate &&
+          !reviewing &&
+          this.db
+            .select({ id: collaborations.id })
+            .from(collaborations)
+            .where(and(eq(collaborations.runId, run.id), eq(collaborations.state, 'OPEN')))
+            .get()
+        ) {
+          if (this.tasks.job(job.id).status === 'INTERRUPTING') {
+            await this.paused(job, run, workspace);
+            return;
+          }
+          this.db.transaction((tx) => {
+            const now = Date.now();
+            tx.update(collaborations)
+              .set({ state: 'SEALED', revision: sql`${collaborations.revision}+1`, updatedAt: now })
+              .where(and(eq(collaborations.jobId, job.id), eq(collaborations.state, 'OPEN')))
+              .run();
+            const current = requireValue(tx.select().from(runs).where(eq(runs.id, run.id)).get());
+            tx.update(runs)
+              .set({
+                status: 'INTERRUPTED',
+                finishedAt: now,
+                updatedAt: now,
+                resumeContext: {
+                  ...current.resumeContext,
+                  snapshot: after,
+                  collaborationWait: true,
+                  interruptionReason: waiting,
+                },
+              })
+              .where(eq(runs.id, run.id))
+              .run();
+            tx.update(jobs)
+              .set({ status: 'PAUSED', error: waiting, updatedAt: now })
+              .where(eq(jobs.id, job.id))
+              .run();
+            tx.update(tickets)
+              .set({ status: 'PAUSED', updatedAt: now })
+              .where(eq(tickets.id, job.targetId))
+              .run();
+            this.release(tx, job);
+            emit(tx, job.projectId, 'collaboration.waiting', {
+              ticketId: job.targetId,
+              jobId: job.id,
+              runId: run.id,
+            });
+          });
+          return;
+        }
+        if (
+          finalize &&
+          (!sameSnapshot(snapshot, after) ||
+            (await git(workspace.path, ['symbolic-ref', '--short', 'HEAD'])) !== workspace.branch)
+        )
+          throw new DomainError('WORKSPACE_CHANGED', '收尾期间工作区发生变化，已停止复用');
+        let report: ExecutionReport;
+        if (pendingReview) {
+          if (snapshotHash(after) !== pendingReview.snapshot)
+            throw new DomainError('WORKSPACE_CHANGED', '只读复核期间工作区发生变化，已停止');
+          const decision = truncated ? null : reviewSchema.safeParse(parseReport(result.text));
+          const review = decision?.success ? decision.data : null;
+          const feedback = review?.evidence.trim().slice(0, 1500) || '复核未返回有效证据';
+          report = {
+            ...pendingReview.report,
+            outcome: 'FAILED',
+            diagnostics: [...pendingReview.report.diagnostics, '独立复核：' + feedback],
+          };
+          if (review?.decision === 'CONTINUE' && review.evidence.trim() && review.nextStep.trim()) {
+            guidance =
+              '独立复核建议（不得突破原授权、验证范围或收尾限制）：' +
+              review.nextStep.slice(0, 1800);
+            run = this.continueDiagnosis(
+              job,
+              run,
+              workspace,
               report,
-              stage ? 'NONE' : (action?.testScope ?? null),
-              action?.validationOnly ?? false,
+              after,
+              round + 1,
+              '独立复核发现可执行的下一步，继续原任务',
+              pendingReview.threadId,
             );
+            prompt =
+              pendingReview.instructions +
+              '\n' +
+              diagnosticPrompt(round + 1, report, diagnosis.recent);
+            pendingReview = undefined;
+            continue;
+          }
+          pendingReview = undefined;
+          exhausted = true;
+          report.summary += '。独立复核：' + feedback;
+        } else {
+          const parsed = executionReportSchema.safeParse(parseReport(result.text));
+          report =
+            truncated || !parsed.success
+              ? {
+                  outcome: 'FAILED',
+                  summary:
+                    (truncated ? '输出超过长度限制' : '报告格式无法解析') +
+                    '，已保留工作区。仅补齐简短报告和缺失验证，不重复执行已完成步骤。',
+                  diagnostics: [truncated ? 'max_output_tokens' : '报告不符合执行结果格式'],
+                  remaining: [],
+                  tests: [],
+                }
+              : parsed.data;
+          report.summary = appendAttachments(report.summary, result.attachments.join('\n'));
+          report = ticketPolicy
+            ? validateTicketReport(report, ticketPolicy.scope)
+            : validateActionReport(
+                report,
+                stage ? 'NONE' : (action?.testScope ?? null),
+                action?.validationOnly ?? false,
+              );
+          if (
+            lastDelivery &&
+            report.outcome === 'COMPLETED' &&
+            snapshotHash(after) === lastDelivery.snapshot
+          ) {
+            report = {
+              ...lastDelivery.report,
+              diagnostics: [
+                ...lastDelivery.report.diagnostics,
+                '部署输入没有变化，未重复执行失败的部署。',
+              ],
+            };
+          }
+        }
         if (
           action?.validationSnapshot &&
           report.outcome === 'COMPLETED' &&
@@ -851,28 +1253,78 @@ export class Scheduler {
               '没有待用户答复的问题；补测按失败结束，不自动修复源码或重复测试。',
             ],
           };
-        if (!waitingForUser && !action?.validationOnly && needsDiagnosticFollowup(report, round)) {
-          if (round < MAX_DIAGNOSTIC_FOLLOWUPS) {
-            const next = this.continueDiagnosis(job, run, workspace, report, after, round + 1);
-            run = next;
-            prompt = basePrompt + '\n' + diagnosticPrompt(round + 1, report);
-            continue;
+        const followUp = (phase: string, state: typeof after, extra = '', reason?: string) => {
+          const fingerprint = snapshotHash(state);
+          const decision = diagnosis.observe(
+            report,
+            phase,
+            fingerprint,
+            phase === '执行' && lastDelivery?.snapshot === fingerprint,
+          );
+          if (decision === 'STOP') {
+            report = {
+              ...report,
+              outcome: 'FAILED',
+              summary: report.summary + '。复核后仍无实质进展，已保留工作区和检查证据。',
+            };
+            return false;
           }
-          report = {
-            ...report,
-            outcome: 'FAILED',
-            summary: '诊断未完成，任务已停止：' + report.summary,
-            remaining: [
-              ...report.remaining,
-              '补全具体诊断证据后再恢复；当前没有待用户答复的问题。',
-            ],
-          };
-        }
-        if (batch && !waitingForUser) {
+          const nextPrompt =
+            taskPrompt +
+            extra +
+            (reuse
+              ? '\n原报告未通过验证策略。逐项复核已有证据，不修改源码，不重做已经完成的测试。'
+              : '');
+          if (decision === 'REVIEW')
+            pendingReview = {
+              report,
+              snapshot: fingerprint,
+              threadId: result.threadId || undefined,
+              instructions: nextPrompt,
+            };
+          run = this.continueDiagnosis(
+            job,
+            run,
+            workspace!,
+            report,
+            state,
+            round + 1,
+            decision === 'REVIEW' ? '诊断进展停滞，启动独立只读复核' : reason,
+          );
+          const diagnostic = diagnosticPrompt(round + 1, report, diagnosis.recent);
+          if (batch && decision !== 'REVIEW') guidance = diagnostic;
+          prompt = nextPrompt + '\n' + diagnostic;
+          return true;
+        };
+        if (
+          !exhausted &&
+          !waitingForUser &&
+          (!action?.validationOnly || !!stage) &&
+          report.outcome !== 'COMPLETED' &&
+          followUp('执行', after)
+        )
+          continue;
+        if (batch && !waitingForUser && !exhausted) {
           started = false;
           let reason = '';
           if (stage && report.outcome === 'COMPLETED') {
-            await this.batches.advance(job.targetId, workspace);
+            try {
+              await this.batches.advance(job.targetId, workspace);
+            } catch (error) {
+              if (
+                !(error instanceof DomainError) ||
+                !['BATCH_CONFLICT', 'BATCH_UNRESOLVED', 'BATCH_DIRTY'].includes(error.code)
+              )
+                throw error;
+              report = {
+                ...report,
+                outcome: 'FAILED',
+                summary: error.message,
+                diagnostics: [...report.diagnostics, error.message],
+              };
+              if (followUp('集成准备', await gitSnapshot(workspace.path))) continue;
+              throw error;
+            }
             reason =
               stage.kind === 'CONFLICT'
                 ? '冲突已解决，继续集成其余成果'
@@ -891,7 +1343,7 @@ export class Scheduler {
               }),
             ))
           ) {
-            reason = '组合检查失败，尝试一次集成修复';
+            if (followUp('集成验证', after, '', '组合检查失败，修复后按原范围验证')) continue;
           }
           if (reason) {
             run = this.continueDiagnosis(
@@ -928,16 +1380,22 @@ export class Scheduler {
               !(await this.batches.repair(job.targetId, workspace, error.message))
             )
               throw error;
-            run = this.continueDiagnosis(
-              job,
-              run,
-              workspace,
-              { ...report, outcome: 'FAILED', summary: error.message },
-              await gitSnapshot(workspace.path),
-              round + 1,
-              '构建失败，尝试一次集成修复',
-            );
-            continue;
+            report = {
+              ...report,
+              outcome: 'FAILED',
+              summary: error.message,
+              diagnostics: [...report.diagnostics, error.message],
+            };
+            if (
+              followUp(
+                '集成构建',
+                await gitSnapshot(workspace.path),
+                '',
+                '构建失败，修复集成成果后重新验证',
+              )
+            )
+              continue;
+            throw error;
           }
         }
         const deferDeployment =
@@ -1023,24 +1481,23 @@ export class Scheduler {
               remaining: ['完成本地部署和配方要求的检查'],
             };
             if (
-              !failFast &&
-              failedDeployment?.phase !== 'CONFIGURING' &&
-              round < MAX_DIAGNOSTIC_FOLLOWUPS
+              failedDeployment &&
+              (!failFast || ['BUILDING', 'CONFIGURING'].includes(failedDeployment.phase)) &&
+              !action?.validationOnly &&
+              this.tasks.job(job.id).status === 'RUNNING'
             ) {
-              const next = this.continueDiagnosis(
-                job,
-                run,
-                workspace,
-                report,
-                await gitSnapshot(workspace.path),
-                round + 1,
-              );
-              run = next;
-              prompt =
-                basePrompt +
-                '\n部署阶段由 Backend 自动执行。请根据以下部署失败日志修复源码或构建问题，再返回报告；请在当前 Ticket 工作区修复部署配置及脚本（默认 .workbench/deploy.json，已登记路径优先），纳入本次 Git 成果，不修改主仓库；Backend 随后读取新成果重试部署，不擅自发布远端生产。\n' +
-                diagnosticPrompt(round + 1, report);
-              continue;
+              const state = await gitSnapshot(workspace.path);
+              lastDelivery = { id: failedDeployment.id, report, snapshot: snapshotHash(after) };
+              if (
+                followUp(
+                  failedDeployment.phase,
+                  state,
+                  finalize
+                    ? '\n收尾仅核对失败证据，不修改源码或自行发布。'
+                    : '\nBackend 部署失败。仅在当前获授权工作区修复实际故障，核对构建、配置及脚本，重用已通过的检查。不可擅自部署或更改验证、回退策略。Backend 仅在部署输入有变化时重试。',
+                )
+              )
+                continue;
             }
           }
         }
@@ -1052,6 +1509,11 @@ export class Scheduler {
               report: { ...report, git: after },
               resumeContext: {
                 ...tx.select().from(runs).where(eq(runs.id, run.id)).get()?.resumeContext,
+                ...(lastDelivery &&
+                report.outcome === 'FAILED' &&
+                lastDelivery.snapshot === snapshotHash(after)
+                  ? { retryDeploymentId: lastDelivery.id, developmentComplete: true }
+                  : {}),
                 snapshot: after,
               },
               updatedAt: Date.now(),
@@ -1116,11 +1578,12 @@ export class Scheduler {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const infrastructureFailure =
-        error instanceof RuntimeUnavailableError ||
-        this.runtimes.config(job.projectId).runtimeStatus === 'RECOVERING';
+        !(error instanceof CleanupBlocked) &&
+        (error instanceof RuntimeUnavailableError ||
+          this.runtimes.config(job.projectId).runtimeStatus === 'RECOVERING');
       // When execution was started, a failed RPC alone does not prove children stopped.
       let stopped = !started && !(error instanceof DeploymentFailure && !error.stopped);
-      if (started) {
+      if (started && !(error instanceof CleanupBlocked)) {
         try {
           const identity = this.db.select().from(runs).where(eq(runs.id, run.id)).get()
             ?.resumeContext?.runtimeInstanceId;
@@ -1716,6 +2179,7 @@ export class Scheduler {
     snapshot: Awaited<ReturnType<typeof gitSnapshot>>,
     round: number,
     batchReason?: string,
+    resumeThread?: string,
   ): Run {
     const reason =
       batchReason ??
@@ -1734,7 +2198,7 @@ export class Scheduler {
       jobId: job.id,
       ticketId: previous.ticketId,
       role: previous.role,
-      threadId: batchReason ? null : finished.threadId,
+      threadId: resumeThread ?? (batchReason ? null : finished.threadId),
       workspaceId: workspace.id,
       planId: previous.planId,
       previousRunId: previous.id,
@@ -1816,6 +2280,10 @@ export class Scheduler {
           .set({ status: cancel ? 'CANCELLED' : 'PAUSED', updatedAt: Date.now() })
           .where(eq(actions.id, job.targetId))
           .run();
+      if (cancel && job.jobType === 'ACTION') {
+        new Tasks(tx).closeInteraction(job.id);
+        emit(tx, job.projectId, 'job.cancelled', { jobId: job.id, targetId: job.targetId });
+      }
       this.release(tx, job);
       emit(tx, job.projectId, cancel ? 'queue.updated' : 'job.paused', { jobId: job.id });
     });
@@ -1908,6 +2376,8 @@ export class Scheduler {
         throw new DomainError('STILL_ACTIVE', '执行尚未确认停止，请稍后重试取消');
       return this.tasks.cancelPending(jobId);
     }
+    if (job.status === 'BLOCKED' && !this.active.has(jobId) && this.tasks.interactionForJob(jobId))
+      return this.tasks.cancelPending(jobId);
     if (['PENDING', 'PAUSED'].includes(job.status)) return this.tasks.cancelPending(jobId);
     this.cancelling.add(jobId);
     try {
@@ -1922,10 +2392,13 @@ export class Scheduler {
     jobId: string,
     confirmChanged = false,
     automatic = false,
+    finalizeRunId?: string,
   ): Promise<Job> {
     const existing = this.resuming.get(jobId);
+    if (existing && finalizeRunId)
+      throw new DomainError('STILL_ACTIVE', '任务正在恢复，请勿重复提交');
     if (existing) return existing;
-    const promise = this.resumeOnce(projectId, jobId, confirmChanged, automatic);
+    const promise = this.resumeOnce(projectId, jobId, confirmChanged, automatic, finalizeRunId);
     this.resuming.set(jobId, promise);
     try {
       return await promise;
@@ -1938,6 +2411,7 @@ export class Scheduler {
     jobId: string,
     confirmChanged = false,
     automatic = false,
+    finalizeRunId?: string,
   ) {
     const job = this.tasks.job(jobId, projectId);
     if (
@@ -1957,6 +2431,15 @@ export class Scheduler {
       this.tasks.ticket(job.targetId).executionAuthorization !== 'AUTHORIZED'
     )
       throw new DomainError('AUTHORIZATION_REQUIRED', '请先授权当前 Ticket');
+    if (
+      job.status === 'PAUSED' &&
+      this.db
+        .select({ id: collaborations.id })
+        .from(collaborations)
+        .where(and(eq(collaborations.jobId, job.id), eq(collaborations.state, 'SEALED')))
+        .get()
+    )
+      throw new DomainError('COLLABORATION_PENDING', '请先在待我处理中提交人工协作结果');
     if (job.status === 'PENDING') return job;
     if (job.jobType === 'TICKET') {
       const dependency = new Dependencies(this.db).details(job.targetId);
@@ -1988,6 +2471,34 @@ export class Scheduler {
       .where(eq(runs.jobId, jobId))
       .orderBy(desc(runs.createdAt))
       .get();
+    if (finalizeRunId) {
+      if (
+        !lastRun ||
+        lastRun.id !== finalizeRunId ||
+        !completedReport(lastRun) ||
+        !['BLOCKED', 'FAILED'].includes(job.status) ||
+        !job.workspaceId ||
+        job.workspaceId !== lastRun.workspaceId ||
+        deployment?.runId === lastRun.id ||
+        (job.jobType === 'ACTION' && this.tasks.action(job.targetId).reviewBatch)
+      )
+        throw new DomainError('NOT_FINALIZABLE', '当前任务没有可复用的收尾报告');
+      if (job.jobType === 'TICKET') {
+        const ticket = this.tasks.ticket(job.targetId);
+        const latest = this.db
+          .select({ id: jobs.id })
+          .from(jobs)
+          .where(and(eq(jobs.jobType, 'TICKET'), eq(jobs.targetId, ticket.id)))
+          .orderBy(desc(jobs.createdAt))
+          .get();
+        if (
+          latest?.id !== job.id ||
+          ticket.currentPlanId !== lastRun.planId ||
+          ticket.status !== job.status
+        )
+          throw new DomainError('NOT_FINALIZABLE', 'Ticket 状态或方案已经变化');
+      }
+    }
     // A queued task has no stopped execution or snapshot to review. Requeue it
     // without stopping a Runtime that may be serving another task in the project.
     if (!lastRun && job.status === 'PAUSED') {
@@ -2013,11 +2524,28 @@ export class Scheduler {
     ) {
       throw new DomainError('BATCH_RETRY', '请从集成验收面板重新选择成果并集成');
     }
+    // A read-only diagnostic run can follow the failed deployment. Only the
+    // original deployment run owns the frozen result and may retry it.
+    const deliveryRun =
+      deployment &&
+      lastRun?.resumeContext?.retryDeploymentId === deployment.id &&
+      lastRun.status === 'FAILED' &&
+      deployment.resultId &&
+      sameSnapshot(
+        lastRun.resumeContext.snapshot,
+        new Dependencies(this.db).result(deployment.resultId).snapshot,
+      )
+        ? this.db
+            .select()
+            .from(runs)
+            .where(and(eq(runs.id, deployment.runId), eq(runs.jobId, jobId)))
+            .get()
+        : lastRun;
     let syncOnResume = false;
     if (
       !automatic &&
       deployment?.stopConfirmed &&
-      deployment.runId === lastRun?.id &&
+      deployment.runId === deliveryRun?.id &&
       ['FAILED', 'INTERRUPTED'].includes(deployment.status)
     ) {
       // A deployment retry reuses an immutable result. If main moved, only a
@@ -2034,7 +2562,7 @@ export class Scheduler {
       if (!syncOnResume) {
         const promise = this.restartDelivery(
           job,
-          requireValue(lastRun),
+          requireValue(deliveryRun),
           deployment.id,
           false,
         ).finally(() => this.active.delete(job.id));
@@ -2053,6 +2581,23 @@ export class Scheduler {
       const runtime = this.runtimes.instances.get(projectId);
       if (!runtime) throw new RuntimeUnavailableError('Runtime 尚未就绪');
       await runtime.checkHealth?.();
+    } else if (lastRun?.resumeContext?.collaborationWait && job.status === 'PAUSED') {
+      const parked = this.db
+        .select()
+        .from(workspaces)
+        .where(eq(workspaces.id, job.workspaceId ?? ''))
+        .get();
+      if (
+        !parked ||
+        parked.resourceStatus !== 'ACTIVE' ||
+        parked.ticketId !== job.targetId ||
+        lastRun.planId !== this.tasks.ticket(job.targetId).currentPlanId ||
+        (await git(parked.path, ['symbolic-ref', '--short', 'HEAD'])) !== parked.branch
+      )
+        throw new DomainError('WORKSPACE_CHANGED', '协作期间工作区、分支或方案发生变化');
+    } else if (lastRun && (finalizeRunId || lastRun.resumeContext?.cleanup)) {
+      // Pure report replay had no runtime or terminals of its own.
+      if (!rejectedReplay(lastRun)) await this.verifyStopped(lastRun);
     } else await this.runtimes.stop(projectId);
     const previous = this.db
       .select()
@@ -2070,6 +2615,14 @@ export class Scheduler {
     if (automatic && (recovery?.state !== 'PENDING' || !recovery.confirmedStopped))
       throw new DomainError('RECOVERY_NOT_VERIFIED', '缺少自动恢复的停止核验记录');
     const recorded = previous?.resumeContext?.snapshot as typeof current | undefined;
+    if (
+      finalizeRunId &&
+      (!workspace ||
+        workspace.resourceStatus !== 'ACTIVE' ||
+        workspace.projectId !== projectId ||
+        (await git(workspace.path, ['symbolic-ref', '--short', 'HEAD'])) !== workspace.branch)
+    )
+      throw new DomainError('WORKSPACE_UNAVAILABLE', '原工作区不可用或分支已切换，无法继续收尾');
     if (!recorded && !confirmChanged)
       throw new DomainError(
         'RECOVERY_REVIEW_REQUIRED',
@@ -2081,12 +2634,24 @@ export class Scheduler {
         '工作区在暂停后发生变化，请查看 Diff 并确认后恢复',
       );
     this.db.transaction((tx) => {
+      if (
+        this.tasks.job(job.id).status !== job.status ||
+        (finalizeRunId &&
+          (previous?.id !== finalizeRunId ||
+            (job.jobType === 'TICKET' &&
+              this.tasks.ticket(job.targetId).executionAuthorization !== 'AUTHORIZED')))
+      )
+        throw new DomainError('NOT_RESUMABLE', '任务状态已变化，请刷新');
       if (previous)
         tx.update(runs)
           .set({
             resumeContext: {
               ...previous.resumeContext,
               confirmedSnapshot: current,
+              finalizeRequested: !!finalizeRunId,
+              revalidate:
+                !!finalizeRunId &&
+                (rejectedReplay(previous) || !recorded || !sameSnapshot(recorded, current)),
               syncOnResume,
               userConfirmedChanged: confirmChanged,
               ...(question?.resolved && question.runId === previous.id

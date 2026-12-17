@@ -87,7 +87,8 @@ if(phase==='rollback') for(const file of ['index.html','.workbench-deployment.js
   await git(f.repositoryPath, ['commit', '-m', 'Version static deployment recipe']);
   f.store.db
     .update(projects)
-    .set({ deploymentMode: 'AUTO' })
+    // Each version exercises its own publication, even while older Tickets await review.
+    .set({ deploymentMode: 'AUTO', reviewBatchSize: 0 })
     .where(eq(projects.id, f.project.id))
     .run();
   const create = async () => {

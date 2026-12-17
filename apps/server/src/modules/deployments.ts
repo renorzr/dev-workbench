@@ -18,6 +18,8 @@ import { z } from 'zod';
 import { gitFile, gitSnapshot, sameSnapshot } from '../infrastructure/git.js';
 import { Dependencies } from './dependencies.js';
 import { Mainline } from './mainline.js';
+import { currentSteps, milestones } from './deployment-activity.js';
+import type { JobDeployment } from '@workbench/shared';
 import { progressReader, type FileProgress } from './deployment-progress.js';
 import { StaticPublications } from './static-publications.js';
 import {
@@ -83,6 +85,38 @@ export class Deployments {
   private progress = new Map<string, FileProgress>();
   fileProgress(deploymentId: string) {
     return this.progress.get(deploymentId);
+  }
+  private activity = new Map<
+    string,
+    Pick<JobDeployment, 'steps' | 'lastOutputAt' | 'milestones'>
+  >();
+  jobDeployments(projectId: string) {
+    const d = deployments;
+    const records = new Map<string, JobDeployment>();
+    const rows = this.db
+      .select({
+        id: d.id,
+        jobId: d.jobId,
+        runId: d.runId,
+        status: d.status,
+        phase: d.phase,
+        createdAt: d.createdAt,
+        finishedAt: d.finishedAt,
+        phaseTimes: d.phaseTimes,
+      })
+      .from(d)
+      .where(eq(d.projectId, projectId))
+      .orderBy(desc(d.createdAt))
+      .all();
+    for (const { jobId, ...row } of rows) {
+      if (records.has(jobId)) continue;
+      records.set(jobId, {
+        ...row,
+        ...this.activity.get(row.id),
+        progress: this.fileProgress(row.id),
+      });
+    }
+    return records;
   }
   private active = new Map<string, { stop: () => Promise<void> }>();
   private interrupted = new Set<string>();
@@ -477,10 +511,18 @@ export class Deployments {
       });
       child.once('close', (code, signal) => done({ code, signal }));
     });
+    const live: { steps: string[]; milestones: string[]; lastOutputAt?: number } = {
+      steps: [],
+      milestones: [],
+    };
+    this.activity.set(d.id, live);
     let output = '';
     const log = (chunk: Buffer) => {
+      live.lastOutputAt = Date.now();
       const delta = chunk.toString();
       output = (output + delta).slice(-128000);
+      const recent = milestones(output);
+      if (recent.length) live.milestones = recent;
       this.event(d, 'item/commandExecution/outputDelta', { ...common, itemId, delta });
       void appendFile(resolve(d.artifactPath, 'deployment.log'), delta).catch(() => {});
     };
@@ -511,6 +553,18 @@ export class Deployments {
     // Cancellation can arrive while /proc identity is being read, before the
     // child has been registered in `active`.
     if (this.closing || this.interrupted.has(d.jobId)) void stop().catch(() => {});
+    let sampling = false;
+    const sample = async () => {
+      if (sampling || !pid || !identity) return;
+      sampling = true;
+      try {
+        live.steps = await currentSteps(pid, identity);
+      } finally {
+        sampling = false;
+      }
+    };
+    void sample();
+    const sampler = setInterval(() => void sample(), 2000);
     const timer = setTimeout(() => {
       timedOut = true;
       void stop().catch((error) => {
@@ -551,6 +605,8 @@ export class Deployments {
       if (result.code !== 0)
         throw new Error(`${phase} 失败 (${result.signal ?? result.code})：${output.slice(-2000)}`);
     } finally {
+      clearInterval(sampler);
+      this.activity.delete(d.id);
       clearTimeout(timer);
       this.active.delete(d.jobId);
       this.progress.delete(d.id);

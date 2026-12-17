@@ -4,9 +4,19 @@ import { TestRuntime, until } from '../helpers.js';
 import { rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 class BrowserRuntime extends TestRuntime {
+  private failOnce = false;
+  override async backgroundProcesses() {
+    if (this.failOnce) {
+      this.failOnce = false;
+      throw new Error('simulated list failure');
+    }
+    return [];
+  }
   override async run(options: Parameters<TestRuntime['run']>[0]) {
     if (options.role === 'MONITOR' && options.prompt.includes('BROWSER_HOLD_ANALYSIS'))
       await until(() => !existsSync(resolve(options.cwd, '../hold-analysis')), 15000);
+    if (options.role === 'DEVELOPER' && options.prompt.includes('BROWSER_FINALIZE'))
+      this.failOnce = true;
     return super.run(options);
   }
 }

@@ -174,8 +174,20 @@ export class Workbench {
   snapshot(projectId: string, compactRuns = false) {
     const db = this.db;
     const runColumns = getTableColumns(tables.runs);
+    const deployments = this.deployments.jobDeployments(projectId);
     return {
       project: this.projects.get(projectId),
+      collaborationCount:
+        db
+          .select({ n: sql<number>`count(*)` })
+          .from(tables.collaborations)
+          .where(
+            and(
+              eq(tables.collaborations.projectId, projectId),
+              inArray(tables.collaborations.state, ['OPEN', 'SEALED']),
+            ),
+          )
+          .get()?.n ?? 0,
       dependencyStates: Object.fromEntries(
         db
           .select()
@@ -204,7 +216,13 @@ export class Workbench {
         .where(eq(tables.actions.projectId, projectId))
         .orderBy(desc(tables.actions.createdAt))
         .all(),
-      jobs: queueJobs(db, projectId),
+      jobs: queueJobs(db, projectId).map((job) => {
+        const deployment = deployments.get(job.id);
+        // Do not show an earlier attempt while a resumed job is validating again.
+        if (!deployment || (deployment.createdAt < job.queuedAt && deployment.status !== 'RUNNING'))
+          return job;
+        return { ...job, deployment };
+      }),
       runs: db
         .select(
           compactRuns

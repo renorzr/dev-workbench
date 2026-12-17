@@ -77,11 +77,14 @@ it('keeps investigations read-only even when the primary project is the workspac
   const f = await fixture(async (options) => {
     turns.push(options);
     expect(options.role).toBe('ASSISTANT');
+    expect(options.networkAccess).toBe(true);
+    expect(options.sandbox).toBe('read-only');
     expect(context(options)).toEqual({
       projectRoot: f.repositoryPath,
       workspaceRoot: f.repositoryPath,
     });
     expect(options.prompt).toContain('两个目录均只读');
+    expect(options.prompt).toContain('在生成差异前限制输出');
     expect(options.writableRoots).toBeUndefined();
     expect(options.prompt).toContain('不得创建凭证桥接');
     expect(options.prompt).not.toContain('可在 workspaceRoot 内为必需的单个文件建立符号链接');

@@ -1,3 +1,4 @@
+import { registerStudio } from './modules/studio-routes.js';
 import { registerRepository } from './modules/repository.js';
 import { attachmentBodyLimit, attachmentStream, attachmentUpload } from './modules/attachments.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -30,6 +31,7 @@ const param = (request: FastifyRequest, key: string) =>
 export function registerRoutes(app: FastifyInstance, w: Workbench) {
   const db = w.db;
   registerRepository(app, w);
+  registerStudio(app, w);
   app.post(
     '/api/projects/:projectId/attachments',
     { bodyLimit: attachmentBodyLimit },
@@ -545,6 +547,27 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
     if (ticket.status === 'DONE') throw new DomainError('INVALID_STATE', '已完成 Ticket 不能取消');
     if (w.acceptances.registering(ticket.projectId))
       throw new DomainError('PROJECT_BUSY', '正在合入主分支，请等待本次提交完成');
+    if (
+      ticket.purpose === 'INTERACTION' &&
+      ticket.sourceActionId &&
+      ticket.pendingQuestion &&
+      !ticket.pendingQuestion.resolved
+    ) {
+      const source = db
+        .select()
+        .from(t.jobs)
+        .where(
+          and(
+            eq(t.jobs.projectId, ticket.projectId),
+            eq(t.jobs.activeKey, `ACTION:${ticket.sourceActionId}`),
+          ),
+        )
+        .get();
+      if (source && w.tasks.interactionForJob(source.id)?.ticket.id === ticket.id) {
+        await w.scheduler.cancel(ticket.projectId, source.id);
+        return w.tasks.ticket(ticket.id);
+      }
+    }
     const deliveries = db
       .select()
       .from(t.actions)
@@ -799,6 +822,18 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
       runs: s.runs,
       locks: s.locks,
     };
+  });
+  app.post('/api/projects/:projectId/jobs/:jobId/finalize', async (request) => {
+    const body = z
+      .object({ runId: z.string().uuid(), confirmChanged: z.boolean().default(false) })
+      .parse(request.body);
+    return w.scheduler.resume(
+      param(request, 'projectId'),
+      param(request, 'jobId'),
+      body.confirmChanged,
+      false,
+      body.runId,
+    );
   });
   for (const operation of ['pause', 'interrupt', 'resume', 'cancel'] as const)
     app.post(`/api/projects/:projectId/jobs/:jobId/${operation}`, async (request) => {

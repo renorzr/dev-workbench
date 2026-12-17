@@ -4399,3 +4399,67 @@ code.execution-command {
   font-size: 0.77rem;
   padding: 5px 9px;
 }
+
+.job-progress {
+  display: grid;
+  gap: 10px;
+  padding: 15px 17px;
+  margin-bottom: 12px;
+  border-radius: 7px;
+  border: 1px solid #33464b;
+  background: #162226;
+  color: #bacbd0;
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.job-progress header,
+.job-file-count,
+.job-phases {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+}
+.job-progress header strong {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: #effaf8;
+  font-size: 0.91rem;
+}
+.job-phases {
+  justify-content: flex-start;
+}
+.job-step,
+.job-phases .current,
+.job-progress header svg {
+  color: var(--accent);
+}
+.job-step {
+  overflow-wrap: anywhere;
+}
+.job-file-count progress {
+  flex: 1;
+  min-width: 100px;
+  max-width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.job-progress code {
+  color: #d4e4e6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.job-output {
+  border-top: 1px solid #303f44;
+  padding-top: 9px;
+  color: #97aeb6;
+  font-size: 0.74rem;
+}
+.job-output code {
+  display: block;
+  margin-top: 6px;
+  line-height: 1.6;
+}

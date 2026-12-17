@@ -1,3 +1,7 @@
+import Studio, { TicketStudio } from './Studio';
+import { Inbox, Wrench, Library } from 'lucide-react';
+import { JobProgress } from './JobProgress';
+import type { CleanupRecord } from '@workbench/shared';
 import { ActionNumber, TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
 import { BatchPanel } from './BatchPanel';
 import { RegressionScope } from './RegressionScope';
@@ -90,11 +94,24 @@ import { useDeploymentReview, DeploymentStateBadge } from './DeploymentReview';
 import type { DeploymentReview } from '@workbench/shared';
 const Repository = lazy(() => import('./Repository'));
 type View =
-  'code' | 'assistant' | 'tickets' | 'actions' | 'queue' | 'agents' | 'knowledge' | 'settings';
+  | 'collaboration'
+  | 'tools'
+  | 'assets'
+  | 'code'
+  | 'assistant'
+  | 'tickets'
+  | 'actions'
+  | 'queue'
+  | 'agents'
+  | 'knowledge'
+  | 'settings';
 const nav: { id: View; label: string; icon: typeof MessageSquare }[] = [
   { id: 'assistant', label: 'Assistant', icon: MessageSquare },
   { id: 'tickets', label: 'Tickets', icon: TicketIcon },
   { id: 'actions', label: 'Actions', icon: Zap },
+  { id: 'collaboration', label: '待我处理', icon: Inbox },
+  { id: 'tools', label: '工具库', icon: Wrench },
+  { id: 'assets', label: '资产库', icon: Library },
   { id: 'code', label: '代码', icon: FolderGit2 },
   { id: 'queue', label: '执行队列', icon: ListOrdered },
   { id: 'agents', label: 'Agents & Runtime', icon: Workflow },
@@ -456,6 +473,9 @@ export default function App() {
               >
                 <Icon size={18} />
                 {label}
+                {id === 'collaboration' && !!snapshot?.collaborationCount && (
+                  <span className="nav-count">{snapshot.collaborationCount}</span>
+                )}
                 {id === 'tickets' && awaiting.length > 0 && (
                   <span className="nav-count">{awaiting.length}</span>
                 )}
@@ -620,6 +640,14 @@ export default function App() {
                     createAction={() => setModal('action')}
                   />
                 </>
+              ) : ['collaboration', 'tools', 'assets'].includes(view) ? (
+                <Studio
+                  key={path}
+                  snapshot={snapshot}
+                  view={view}
+                  detail={detailId}
+                  navigate={navigate}
+                />
               ) : view === 'tickets' ? (
                 <TicketsPanel
                   snapshot={snapshot}
@@ -2088,7 +2116,9 @@ function TicketDetail({
                 void execute(() => api(`/api/tickets/${ticket.id}/cancel`, 'POST', {}))
               }
             >
-              取消 Ticket
+              {ticket.purpose === 'INTERACTION' && ticket.sourceActionId
+                ? '取消提问及关联任务'
+                : '取消 Ticket'}
             </button>
           )}
         </div>
@@ -2117,6 +2147,7 @@ function TicketDetail({
       </div>
       <div className="issue-layout">
         <div className="issue-main">
+          <TicketStudio key={ticket.id} pid={ticket.projectId} tid={ticket.id} />
           {tab === 'discussion' ? (
             <>
               <div className="issue-thread">
@@ -2206,7 +2237,7 @@ function TicketDetail({
                   </div>
                 )}
               </div>
-              {question && !question.resolved && (
+              {question && !question.resolved && ticket.status !== 'CANCELLED' && (
                 <div className="question-card">
                   <h3>
                     <CircleHelp size={18} />
@@ -2374,7 +2405,7 @@ function TicketDetail({
               {!historyLoaded && !historyError ? (
                 <p className="muted">正在加载执行历史…</p>
               ) : (
-                <RunList runs={related} />
+                <RunList jobs={snapshot.jobs} runs={related} />
               )}
             </>
           ) : tab === 'diff' ? (
@@ -2751,7 +2782,10 @@ function Timeline({ events, runs }: { events: Snapshot['events']; runs: Run[] })
     </div>
   );
 }
-function RunList({ runs }: { runs: Run[] }) {
+function RunList({ runs, jobs }: { runs: Run[]; jobs: Job[] }) {
+  const deploying = new Set(
+    jobs.filter((j) => j.deployment?.status === 'RUNNING').map((j) => j.deployment!.runId),
+  );
   const chronologicalRuns = [...runs].sort(
     (a, b) => a.startedAt - b.startedAt || a.createdAt - b.createdAt,
   );
@@ -2766,17 +2800,34 @@ function RunList({ runs }: { runs: Run[] }) {
               <strong>{r.role}</strong>
               <code>{short(r.id)}</code>
             </div>
-            <Badge status={r.status} />
+            <Badge status={deploying.has(r.id) ? 'DEPLOYING' : r.status} />
           </div>
           <div className="run-metadata">
             <span>{formatDateTime(r.startedAt)}</span>
             {r.finishedAt && <span>{Math.round((r.finishedAt - r.startedAt) / 1000)} 秒</span>}
+            {r.resumeContext?.independentReview === true ? (
+              <span>独立只读复核</span>
+            ) : (
+              typeof r.resumeContext?.diagnosticRound === 'number' && (
+                <span>继续执行 · 第 {r.resumeContext.diagnosticRound} 轮</span>
+              )
+            )}
+            {typeof r.resumeContext?.reasoningEffort === 'string' && (
+              <span>推理强度 {r.resumeContext.reasoningEffort}</span>
+            )}
             {r.threadId && <span>Thread {short(r.threadId)}</span>}
           </div>
-          {r.error && <div className="inline-error">{r.error}</div>}
+          {r.error && (
+            <div className="inline-error">
+              {r.error.startsWith('任务仍有后台进程，保留工作区锁')
+                ? '上次收尾检测到后台进程，旧版本未记录进程明细'
+                : r.error}
+            </div>
+          )}
+          <CleanupDetails run={r} />
           <RunActivity
             key={r.id}
-            run={r}
+            run={deploying.has(r.id) ? { ...r, status: 'DEPLOYING' } : r}
             initiallyOpen={
               r.id === latestDeveloper?.id ||
               ['STARTING', 'RUNNING', 'WAITING_USER'].includes(r.status)
@@ -2834,6 +2885,117 @@ function RunList({ runs }: { runs: Run[] }) {
     </Empty>
   );
 }
+function CleanupDetails({ run }: { run: Run }) {
+  const record = run.resumeContext?.cleanup as CleanupRecord | undefined;
+  const source = run.resumeContext?.finalizedFrom;
+  if (!record && !source) return null;
+  return (
+    <section className="test-coverage" aria-label="收尾记录">
+      {typeof source === 'string' && (
+        <p>
+          继续收尾 · {short(source)} ·{' '}
+          {run.resumeContext?.revalidate ? '核对改动并补验' : '复用已保存报告'}
+        </p>
+      )}
+      {record && (
+        <>
+          <strong>
+            后台进程 ·{' '}
+            {
+              {
+                WAITING: '等待退出',
+                CLEARED: '已清理',
+                BLOCKED: '未确认退出',
+                CHANGED: '工作区变化待核对',
+              }[record.state]
+            }
+          </strong>
+          <span className="muted"> {formatDateTime(record.checkedAt)}</span>
+          {!record.processes.length && <p>未能获取终端清单</p>}
+          {record.processes.map((p, i) => (
+            <p key={i}>
+              <code>{p.command}</code> · PID {p.pid ?? '未知'} ·{' '}
+              {p.durationMs === null ? '时长未知' : Math.round(p.durationMs / 1000) + ' 秒'} ·{' '}
+              {
+                {
+                  WAITING: '等待退出',
+                  EXITED: '自行退出',
+                  TERMINATED: '已终止并复查',
+                  PROTECTED: '未授权清理，已保留',
+                  UNCONFIRMED: '未确认退出',
+                }[p.result]
+              }
+            </p>
+          ))}
+        </>
+      )}
+    </section>
+  );
+}
+
+function FinalizeButton({
+  job,
+  execute,
+  disabled,
+}: {
+  job: Job;
+  execute: Execute;
+  disabled: boolean;
+}) {
+  const [review, setReview] = useState(''),
+    [busy, setBusy] = useState(false);
+  if (!job.finalizeRunId || !['FAILED', 'BLOCKED'].includes(job.status)) return null;
+  async function finish(confirmChanged = false) {
+    setBusy(true);
+    try {
+      await execute(async () => {
+        try {
+          await api(`/api/projects/${job.projectId}/jobs/${job.id}/finalize`, 'POST', {
+            runId: job.finalizeRunId,
+            confirmChanged,
+          });
+          setReview('');
+        } catch (e) {
+          if (
+            !confirmChanged &&
+            e instanceof ApiError &&
+            ['WORKSPACE_CHANGED', 'RECOVERY_REVIEW_REQUIRED'].includes(e.code)
+          ) {
+            setReview(e.message + '。确认后仅核对现有成果并按原范围补验，不重新开发。');
+            return;
+          }
+          throw e;
+        }
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <button
+        className="button primary"
+        disabled={disabled || busy}
+        onClick={() => void finish()}
+        title="复用完成报告，继续原验收流程和已配置的本地部署"
+      >
+        继续收尾
+      </button>
+      {review && (
+        <JobDiffDialog
+          job={job}
+          title="核对后继续收尾"
+          message={review}
+          close={() => setReview('')}
+          resume={() => void finish(true)}
+          resumeLabel="确认并补验"
+          busy={busy}
+        />
+      )}
+    </>
+  );
+}
+
 function JobDiffDialog({
   job,
   title = '工作区 Diff',
@@ -2918,7 +3080,8 @@ function TicketDevelopmentControls({
   const pauseable = ['PENDING', 'CLAIMED', 'RUNNING', 'BLOCKED', 'INTERRUPTING'].includes(
     job.status,
   );
-  const resumable = ['PAUSED', 'BLOCKED', 'FAILED'].includes(job.status);
+  const resumable =
+    job.error !== '等待人工协作' && ['PAUSED', 'BLOCKED', 'FAILED'].includes(job.status);
   const resume = async (confirmChanged = false) => {
     setBusy(true);
     try {
@@ -2978,8 +3141,13 @@ function TicketDevelopmentControls({
             <GitCompareArrows size={14} />
             查看 Diff
           </button>
+          <FinalizeButton
+            job={job}
+            execute={execute}
+            disabled={busy || ticket.executionAuthorization !== 'AUTHORIZED'}
+          />
           <button
-            className="button primary"
+            className={job.finalizeRunId ? 'button' : 'button primary'}
             disabled={busy || ticket.executionAuthorization !== 'AUTHORIZED'}
             onClick={() => void resume()}
           >
@@ -2994,7 +3162,9 @@ function TicketDevelopmentControls({
         </span>
       )}
       {job.status === 'PAUSED' && (
-        <span className="muted ticket-paused-hint">进度已保留，等待继续</span>
+        <span className="muted ticket-paused-hint">
+          {job.error === '等待人工协作' ? '等待人工协作，提交后自动继续' : '进度已保留，等待继续'}
+        </span>
       )}
       {showDiff && (
         <JobDiffDialog
@@ -3054,7 +3224,19 @@ function JobControls({
         <Badge status={job.status} />
         <span className="subtle-tag">{job.executionMode}</span>
       </div>
-      {job.error && <p className="error-text">{job.error}</p>}
+      {job.error === '等待人工协作' ? (
+        <a className="button" href={'/projects/' + job.projectId + '/tickets/' + job.targetId}>
+          等待人工协作 · 打开工作集
+        </a>
+      ) : (
+        job.error && <p className="error-text">{job.error}</p>
+      )}
+      {(job.error?.includes('后台进程') || job.finalizeRunId) && (
+        <p className="muted">
+          {job.lockHeld ? '工作区锁仍保留' : '当前任务未持有工作区锁'}
+          {job.finalizeRunId ? ' · 已保留完成报告。继续收尾会按原配置执行验收和本地部署。' : ''}
+        </p>
+      )}
       <div>
         {['PENDING', 'RUNNING', 'CLAIMED', 'BLOCKED', 'INTERRUPTING'].includes(job.status) && (
           <button
@@ -3066,7 +3248,7 @@ function JobControls({
             {job.status === 'INTERRUPTING' ? '正在暂停…' : '暂停任务'}
           </button>
         )}
-        {['PAUSED', 'BLOCKED', 'FAILED'].includes(job.status) && (
+        {job.error !== '等待人工协作' && ['PAUSED', 'BLOCKED', 'FAILED'].includes(job.status) && (
           <>
             <button
               className="button"
@@ -3079,7 +3261,12 @@ function JobControls({
               <GitCompareArrows size={14} />
               查看 Diff
             </button>
-            <button className="button primary" disabled={busy} onClick={() => void resume()}>
+            <FinalizeButton job={job} execute={execute} disabled={busy} />
+            <button
+              className={job.finalizeRunId ? 'button' : 'button primary'}
+              disabled={busy}
+              onClick={() => void resume()}
+            >
               <Play size={14} />
               恢复任务
             </button>
@@ -3128,7 +3315,9 @@ function ActionsPanel({
       void api<{ diff: string }>(`/api/actions/${action.id}/diff`).then((x) => setDiff(x.diff));
   }, [action?.id, action?.status, tab]);
   if (action) {
-    const job = snapshot.jobs.find((j) => j.jobType === 'ACTION' && j.targetId === action.id);
+    const job = snapshot.jobs
+      .filter((j) => j.jobType === 'ACTION' && j.targetId === action.id)
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
     return (
       <section className="full-panel">
         <button className="back-button" onClick={() => navigate()}>
@@ -3196,9 +3385,15 @@ function ActionsPanel({
               navigate={navigate}
             />
           )}
-        {action.interactionTicketId && (
-          <p className="amber-text">此 Action 需要用户答复，请在 Tickets 中打开关联交互任务。</p>
-        )}
+        {action.interactionTicketId &&
+          snapshot.tickets.some(
+            (t) =>
+              t.id === action.interactionTicketId &&
+              t.status === 'BLOCKED' &&
+              !t.pendingQuestion?.resolved,
+          ) && (
+            <p className="amber-text">此 Action 需要用户答复，请在 Tickets 中打开关联交互任务。</p>
+          )}
         <div className="detail-tabs">
           <button
             className={tab === 'execution' ? 'active' : ''}
@@ -3214,8 +3409,9 @@ function ActionsPanel({
           <Diff text={diff} />
         ) : (
           <>
+            <JobProgress job={job} action={action} />
             <JobControls job={job} projectId={snapshot.project.id} execute={execute} />
-            <RunList runs={snapshot.runs.filter((r) => r.jobId === job?.id)} />
+            <RunList jobs={snapshot.jobs} runs={snapshot.runs.filter((r) => r.jobId === job?.id)} />
           </>
         )}
       </section>
@@ -3248,6 +3444,13 @@ function ActionsPanel({
                   <ActionNumber id={a.id} />
                   <span>{a.executionMode}</span>
                   <span>{time(a.createdAt)}</span>
+                  {a.status === 'RUNNING' && (
+                    <JobProgress
+                      compact
+                      job={snapshot.jobs.find((j) => j.targetId === a.id && j.status === 'RUNNING')}
+                      action={a}
+                    />
+                  )}
                 </small>
               </div>
               <Badge status={a.status} />
@@ -3376,6 +3579,12 @@ function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execut
                   )}
                 </div>
                 <QueueJobTime job={job} />
+                {['RUNNING', 'INTERRUPTING'].includes(job.status) && (
+                  <JobProgress
+                    job={job}
+                    action={snapshot.actions.find((a) => a.id === job.targetId)}
+                  />
+                )}
                 <JobControls job={job} projectId={snapshot.project.id} execute={execute} />
               </div>
             ))}
@@ -3472,7 +3681,7 @@ function AgentsPanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execu
         {snapshot.runtime.error && <p className="inline-error">{snapshot.runtime.error}</p>}
       </div>
       <h3 className="section-subtitle">最近 Agent Runs</h3>
-      <RunList runs={snapshot.runs.slice(0, 10)} />
+      <RunList jobs={snapshot.jobs} runs={snapshot.runs.slice(0, 10)} />
     </section>
   );
 }

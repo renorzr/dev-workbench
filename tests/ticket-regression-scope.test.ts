@@ -29,6 +29,9 @@ it.each(testScopes)(
       expect(run.resumeContext?.testPolicy).toMatchObject({ scope, type: 'TICKET' });
       expect(run.report?.coverage).toMatchObject({ scope });
       expect(prompts[0]).toContain('本次验证范围：' + scope);
+      expect(prompts[0]).toContain('大型检查逐项串行');
+      expect(prompts[0]).toContain('选测探测本身不列入 tests');
+      expect(prompts[0]).toContain('不得缩减要求的覆盖范围');
       expect(prompts[0]).toContain(
         {
           NONE: '不运行回归测试',
@@ -75,6 +78,19 @@ it('defaults to targeted and rejects unknown or expanded coverage', () => {
     },
   };
   expect(validateTicketReport(report, 'TARGETED').outcome).toBe('FAILED');
+  expect(
+    validateTicketReport(
+      {
+        ...report,
+        coverage: { ...report.coverage, scope: 'TARGETED' },
+        tests: [
+          ...report.tests,
+          { command: 'test:impact --list', result: 'FAILED', details: 'failed' },
+        ],
+      },
+      'TARGETED',
+    ).outcome,
+  ).toBe('FAILED');
   expect(
     validateTicketReport({ ...report, coverage: { ...report.coverage, scope: 'NONE' } }, 'NONE')
       .outcome,

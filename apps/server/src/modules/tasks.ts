@@ -1,3 +1,4 @@
+import { assetLinks, assetVersions, studioAssets } from '@workbench/database';
 import { z } from 'zod';
 import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 import {
@@ -114,6 +115,29 @@ export class Tasks {
     };
     this.db.transaction((tx) => {
       tx.insert(tickets).values(ticket).run();
+      for (const m of ticket.description.matchAll(/@asset\(([a-f0-9-]{36})@(\d+)\)/gi)) {
+        const assetId = m[1]!,
+          version = Number(m[2]);
+        requireValue(
+          tx
+            .select({ id: studioAssets.id })
+            .from(studioAssets)
+            .innerJoin(assetVersions, eq(studioAssets.id, assetVersions.assetId))
+            .where(
+              and(
+                eq(studioAssets.id, assetId),
+                eq(studioAssets.projectId, projectId),
+                eq(assetVersions.version, version),
+              ),
+            )
+            .get(),
+          '引用的资产版本',
+        );
+        tx.insert(assetLinks)
+          .values({ assetId, version, ticketId: ticket.id })
+          .onConflictDoNothing()
+          .run();
+      }
       new Dependencies(tx).set(ticket.id, parsed.dependsOn);
       emit(tx, projectId, 'ticket.created', { ticketId: ticket.id });
     });
@@ -1043,14 +1067,93 @@ export class Tasks {
       return manager.action(action.id);
     });
   }
+  // A stale question must never cancel a later turn or another Action.
+  interactionForJob(jobId: string) {
+    const job = this.job(jobId);
+    if (job.jobType !== 'ACTION') return;
+    const action = this.action(job.targetId);
+    if (action.projectId !== job.projectId || !action.interactionTicketId) return;
+    const ticket = this.ticket(action.interactionTicketId);
+    const question = ticket.pendingQuestion;
+    if (
+      ticket.projectId !== job.projectId ||
+      ticket.purpose !== 'INTERACTION' ||
+      ticket.sourceActionId !== action.id ||
+      !question ||
+      question.resolved ||
+      !['BLOCKED', 'CANCELLED'].includes(ticket.status)
+    )
+      return;
+    const run = this.db
+      .select()
+      .from(runs)
+      .where(eq(runs.jobId, job.id))
+      .orderBy(desc(runs.createdAt), desc(sql`${runs}.rowid`))
+      .get();
+    if (run?.id !== question.runId || run.projectId !== job.projectId) return;
+    return { ticket, run };
+  }
+  closeInteraction(jobId: string) {
+    const pair = this.interactionForJob(jobId);
+    if (!pair) return;
+    const { ticket } = pair;
+    this.db
+      .update(tickets)
+      .set({ status: 'CANCELLED', pendingQuestion: null, updatedAt: Date.now() })
+      .where(eq(tickets.id, ticket.id))
+      .run();
+    emit(this.db, ticket.projectId, 'ticket.updated', {
+      ticketId: ticket.id,
+      jobId,
+      status: 'CANCELLED',
+    });
+  }
+  private releaseStoppedInteraction(jobId: string) {
+    const job = this.job(jobId);
+    const pair = this.interactionForJob(jobId);
+    if (
+      !pair ||
+      job.activeKey !== `ACTION:${job.targetId}` ||
+      this.action(job.targetId).status !== 'BLOCKED'
+    )
+      throw new DomainError('JOB_ACTIVE', '无法确认当前提问与受阻任务的关联');
+    const { run } = pair;
+    const recovery = run.resumeContext?.runtimeRecovery as
+      { confirmedStopped?: boolean } | undefined;
+    const stopped = recovery
+      ? recovery.confirmedStopped === true
+      : run.report?.outcome === 'BLOCKED' && !!run.resumeContext?.snapshot;
+    const claim = this.db.select().from(projectClaims).where(eq(projectClaims.jobId, jobId)).get();
+    const held = this.db.select().from(locks).where(eq(locks.holderJobId, jobId)).all();
+    if (
+      !stopped ||
+      run.status !== 'BLOCKED' ||
+      !run.finishedAt ||
+      (claim && claim.runId !== run.id) ||
+      held.some((lock) => lock.holderRunId !== run.id)
+    )
+      throw new DomainError('STILL_ACTIVE', '尚未确认提问所属执行已停止，保留任务和工作区');
+    if (claim || held.length) {
+      this.db.delete(locks).where(eq(locks.holderJobId, jobId)).run();
+      this.db.delete(projectClaims).where(eq(projectClaims.jobId, jobId)).run();
+      emit(this.db, job.projectId, 'workspace.unlocked', { jobId });
+    }
+  }
   cancelPending(jobId: string) {
     const job = this.job(jobId);
     if (['COMPLETED', 'CANCELLED'].includes(job.status)) return job;
-    if (!['PENDING', 'PAUSED', 'FAILED'].includes(job.status))
-      throw new DomainError('JOB_ACTIVE', '执行任务需先确认停止');
     this.db.transaction((tx) => {
+      const tasks = new Tasks(tx);
+      if (job.status === 'BLOCKED') tasks.releaseStoppedInteraction(jobId);
+      else if (!['PENDING', 'PAUSED', 'FAILED'].includes(job.status))
+        throw new DomainError('JOB_ACTIVE', '执行任务需先确认停止');
       tx.update(jobs)
-        .set({ status: 'CANCELLED', activeKey: null, updatedAt: Date.now() })
+        .set({
+          status: 'CANCELLED',
+          activeKey: null,
+          ...(job.status === 'BLOCKED' ? { error: null } : {}),
+          updatedAt: Date.now(),
+        })
         .where(eq(jobs.id, jobId))
         .run();
       const latest = tx
@@ -1075,6 +1178,7 @@ export class Tasks {
           .set({ status: 'CANCELLED', updatedAt: Date.now() })
           .where(eq(actions.id, job.targetId))
           .run();
+      if (updatesTarget && job.jobType === 'ACTION') tasks.closeInteraction(jobId);
       emit(tx, job.projectId, 'job.cancelled', {
         jobId,
         targetId: job.targetId,

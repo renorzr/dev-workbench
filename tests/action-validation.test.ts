@@ -323,6 +323,12 @@ it('keeps full scope through diagnostic continuations when the model reports red
     runtime.run = async (options) => {
       if (options.role === 'MONITOR') return original(options);
       count++;
+      expect(options.preferHigh).toBe(true);
+      if (options.prompt.startsWith('独立只读失败复核')) {
+        expect(options.prompt).toContain('FULL');
+        expect(options.sandbox).toBe('read-only');
+        return original(options);
+      }
       expect(options.prompt).toContain('本次验证范围：FULL');
       const threadId = options.threadId ?? randomUUID(),
         turnId = randomUUID();
@@ -341,7 +347,10 @@ it('keeps full scope through diagnostic continuations when the model reports red
       testScope: 'FULL',
     });
     await until(() => f.w.tasks.action(a.id).status === 'FAILED');
-    expect(count).toBe(2);
+    expect(count).toBe(4);
+    expect(
+      f.w.snapshot(f.project.id).runs.filter((r) => r.resumeContext?.independentReview),
+    ).toHaveLength(1);
     for (const r of f.w.snapshot(f.project.id).runs)
       expect(r.resumeContext?.testPolicy).toMatchObject({ scope: 'FULL' });
   } finally {

@@ -430,7 +430,7 @@ export class BatchReview {
   }
   async repair(actionId: string, w: Workspace, failure: string) {
     const batch = requireValue(this.tasks.action(actionId).reviewBatch);
-    if (batch.step || batch.repaired || batch.resolution) return false;
+    if (batch.step || batch.resolution) return false;
     await this.guard(w, batch);
     if ((await gitSnapshot(w.path)).status) return false;
     this.db

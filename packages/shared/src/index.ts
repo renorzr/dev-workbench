@@ -401,7 +401,33 @@ export interface Action {
   createdAt: number;
   updatedAt: number;
 }
+export interface CleanupRecord {
+  state: 'WAITING' | 'CLEARED' | 'BLOCKED' | 'CHANGED';
+  checkedAt: number;
+  processes: {
+    command: string;
+    pid: number | null;
+    durationMs: number | null;
+    result: 'WAITING' | 'EXITED' | 'TERMINATED' | 'PROTECTED' | 'UNCONFIRMED';
+  }[];
+}
+export interface JobDeployment {
+  id: string;
+  runId: string;
+  status: string;
+  phase: string;
+  createdAt: number;
+  finishedAt: number | null;
+  phaseTimes: { phase: string; startedAt: number }[] | null;
+  progress?: { label: string; completed: number; total: number };
+  steps?: string[];
+  milestones?: string[];
+  lastOutputAt?: number;
+}
 export interface Job {
+  deployment?: JobDeployment;
+  finalizeRunId?: string;
+  lockHeld?: boolean;
   queuedAt?: number;
   startedAt?: number | null;
   statusChangedAt?: number;
@@ -493,6 +519,7 @@ export interface RuntimeConfig {
   updatedAt: number;
 }
 export interface Snapshot {
+  collaborationCount?: number;
   dependencyStates?: Record<
     string,
     { ready: boolean; reasons: string[]; inputs?: Record<string, string> }
@@ -577,3 +604,4 @@ export interface RepositoryState {
   outgoing: RepositoryCommit[];
   writable: boolean;
 }
+export * from './collaboration.js';

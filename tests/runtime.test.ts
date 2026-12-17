@@ -73,6 +73,27 @@ it('passes the shared Git root and network access on new and resumed workspace d
     await runtime.stop();
   }
 });
+it('sets networking without writable roots for new and resumed read-only turns', async () => {
+  const runtime = new CodexRuntime({
+    cwd: process.cwd(),
+    binary: process.execPath,
+    args: [resolve('tests/fixtures/codex.mjs')],
+  });
+  const requests = vi.spyOn(runtime, 'request');
+  try {
+    const run = { ...options('inspect'), networkAccess: true, writableRoots: [process.cwd()] };
+    const { threadId } = await runtime.run(run);
+    await runtime.run({ ...run, threadId });
+    await runtime.run({ ...run, threadId, networkAccess: false });
+    expect(
+      requests.mock.calls
+        .filter(([method]) => method === 'turn/start')
+        .map(([, params]) => params?.sandboxPolicy),
+    ).toEqual([true, true, false].map((networkAccess) => ({ type: 'readOnly', networkAccess })));
+  } finally {
+    await runtime.stop();
+  }
+});
 it('interrupt acknowledgement arrives before terminal notification', async () => {
   const runtime = new CodexRuntime({
     cwd: process.cwd(),
@@ -148,6 +169,29 @@ it('liveness inspection settles a hanging Turn even when the process exit notifi
     await until(async () => (await processStart(pid)) === null);
     await expect(runtime.checkHealth()).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
     await expect(result).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
+  } finally {
+    await runtime.stop();
+  }
+});
+
+it('raises medium only on supported active models, including resumed threads', async () => {
+  const runtime = new CodexRuntime({
+    cwd: process.cwd(),
+    binary: process.execPath,
+    args: [resolve('tests/fixtures/codex.mjs')],
+  });
+  const requests = vi.spyOn(runtime, 'request');
+  try {
+    const base = { ...options('check'), effort: 'medium', preferHigh: true };
+    const first = await runtime.run(base);
+    await runtime.run({ ...base, threadId: first.threadId });
+    await runtime.run({ ...base, model: 'limited' });
+    await runtime.run({ ...base, effort: 'xhigh' });
+    await runtime.run({ ...base, preferHigh: false });
+    expect(requests.mock.calls.filter(([m]) => m === 'model/list')).toHaveLength(2);
+    expect(
+      requests.mock.calls.filter(([m]) => m === 'turn/start').map(([, p]) => p?.effort),
+    ).toEqual(['high', 'high', 'medium', 'xhigh', 'medium']);
   } finally {
     await runtime.stop();
   }

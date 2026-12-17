@@ -262,7 +262,8 @@ it('missing configuration cannot become REVIEW, and a deployment Action reuses c
     const ticket = f.createTicket();
     await until(() => f.w.tasks.ticket(ticket.id).status === 'FAILED');
     expect(f.w.deployments.list(ticket.id)[0]?.phase).toBe('CONFIGURING');
-    expect(f.calls()).toBe(1);
+    expect(f.calls()).toBe(2); // Initial development and one configuration diagnosis.
+    expect(f.w.deployments.list(ticket.id)).toHaveLength(1);
     const workspace = f.w.snapshot(f.project.id).workspaces.find((w) => w.ticketId === ticket.id)!;
     await f.configure(workspace.path);
     const a = f.w.tasks.createDeploymentAction(f.project.id, ticket.id);
@@ -270,7 +271,7 @@ it('missing configuration cannot become REVIEW, and a deployment Action reuses c
     expect(duplicate.id).toBe(a.id);
     await until(() => f.w.tasks.action(a.id).status === 'COMPLETED', 10000);
     expect(f.w.tasks.ticket(ticket.id).status).toBe('REVIEW');
-    expect(f.calls()).toBe(1);
+    expect(f.calls()).toBe(2); // Initial development and one configuration diagnosis.
   } finally {
     await f.close();
   }
@@ -513,7 +514,7 @@ it('a maintenance Action can configure deployment then publish a named Ticket in
     });
     await until(() => f.w.tasks.action(action.id).status === 'COMPLETED', 10000);
     expect(f.w.tasks.ticket(ticket.id).status).toBe('REVIEW');
-    expect(f.calls()).toBe(2); // One original developer Turn and one configuration maintenance Turn.
+    expect(f.calls()).toBe(3); // Initial development, configuration diagnosis and explicit maintenance.
     expect(action.workspaceId).not.toBe(primary.id);
     expect(await git(f.repositoryPath, ['status', '--porcelain'])).toBe('');
     const d = f.w.deployments.list(ticket.id)[0]!;
@@ -908,3 +909,26 @@ it('fails a disposable deployment once without hidden rollback or AI repair', as
     await f.close();
   }
 });
+
+it('hands missing configuration back to the same authorized worktree and deploys the changed input', async () => {
+  const f = await deploymentFixture();
+  try {
+    f.store.db
+      .update(projects)
+      .set({ deploymentMode: 'AUTO', reviewBatchSize: 0 })
+      .where(eq(projects.id, f.project.id))
+      .run();
+    f.setDeveloperHook(async (options) => {
+      if (options.prompt.includes('Backend 部署失败')) await f.configure(options.cwd);
+    });
+    const t = f.createTicket();
+    await until(() => f.w.tasks.ticket(t.id).status === 'REVIEW', 15000);
+    const records = f.w.deployments.list(t.id);
+    expect(records.map((r) => r.status)).toEqual(['READY', 'FAILED']);
+    expect(records[0]?.workspaceId).toBe(records[1]?.workspaceId);
+    expect(f.calls()).toBe(2);
+    expect(await readFile(f.counter, 'utf8')).toBe('1');
+  } finally {
+    await f.close();
+  }
+}, 20000);

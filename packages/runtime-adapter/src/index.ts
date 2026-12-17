@@ -64,6 +64,8 @@ export interface RunOptions {
   threadId?: string;
   model?: string | null;
   effort?: string;
+  preferHigh?: boolean;
+  onEffort?: (effort: string) => void;
   sandbox?: string;
   writableRoots?: string[];
   networkAccess?: boolean;
@@ -91,6 +93,7 @@ export interface Runtime {
   stop(): Promise<void>;
   run(options: RunOptions): Promise<TurnResult>;
   interrupt(threadId: string, turnId: string): Promise<void>;
+  terminateBackgroundProcess?(threadId: string, processId: string): Promise<boolean>;
   backgroundProcesses(threadId: string): Promise<unknown[]>;
   onExit?: (error: Error) => void;
   checkHealth?(): Promise<void>;
@@ -339,6 +342,38 @@ export class CodexRuntime implements Runtime {
     this.process = null;
     this.ready = null;
   }
+  private highSupport = new Map<string, boolean>();
+  private async supportsHigh(model: string) {
+    const cached = this.highSupport.get(model);
+    if (cached !== undefined) return cached;
+    try {
+      let cursor: string | undefined;
+      for (let page = 0; page < 5; page++) {
+        const res = await this.request(
+          'model/list',
+          { limit: 100, includeHidden: true, ...(cursor ? { cursor } : {}) },
+          3000,
+        );
+        const models = res.data as {
+          id: string;
+          model: string;
+          supportedReasoningEfforts?: { reasoningEffort: string }[];
+        }[];
+        const info = models.find((m) => m.model === model || m.id === model);
+        if (info) {
+          const supported =
+            info.supportedReasoningEfforts?.some((o) => o.reasoningEffort === 'high') ?? false;
+          this.highSupport.set(model, supported);
+          return supported;
+        }
+        if (typeof res.nextCursor !== 'string' || !res.nextCursor) break;
+        cursor = res.nextCursor;
+      }
+    } catch {
+      /* Older providers may not expose model capabilities. */
+    }
+    return false;
+  }
   async run(options: RunOptions): Promise<TurnResult> {
     await this.start();
     if (this.failure) throw this.failure;
@@ -360,11 +395,12 @@ export class CodexRuntime implements Runtime {
         : {}),
       ...(options.model ? { model: options.model } : {}),
       developerInstructions:
-        options.role === 'DEVELOPER'
-          ? '你是工作台 Developer。只执行当前任务，不自动合并主分支。禁止自行创建子 Agent。'
-          : '你是工作台只读 Agent。可以调查代码，不可修改项目。正式研发只能提议 Ticket 草稿，创建和授权须由用户点击界面选项。禁止自行创建子 Agent。',
+        options.role === 'DEVELOPER' && sandbox !== 'read-only'
+          ? '你是工作台 Developer。持续推进当前授权目标，主动排障和验证，直到交付或确有无法自行消除的障碍。不自动合并主分支。禁止自行创建子 Agent。'
+          : '你是工作台只读 Agent。主动调查到取得可核验证据，遇到工具限制时尝试其他获准路径。可以调查代码，不可修改项目。联网仅用于任务所需的只读查询，禁止远端写操作或泄露凭证。排查 GitHub Actions 时优先用 gh，若日志缓存不可写或运行正在重试，用 gh api repos/{owner}/{repo}/actions/jobs/{job_id}/logs 读取对应任务日志。正式研发只能提议 Ticket 草稿，创建和授权须由用户点击界面选项。禁止自行创建子 Agent。',
     };
     let threadId = options.threadId;
+    let activeModel = options.model;
     if (threadId) {
       try {
         const resumed = await this.request('thread/resume', {
@@ -373,6 +409,7 @@ export class CodexRuntime implements Runtime {
           excludeTurns: true,
         });
         threadId = (resumed.thread as { id: string }).id;
+        if (typeof resumed.model === 'string') activeModel = resumed.model;
       } catch (error) {
         if (
           error instanceof Error &&
@@ -390,8 +427,18 @@ export class CodexRuntime implements Runtime {
         ...(options.tools?.length ? { dynamicTools: options.tools } : {}),
       });
       threadId = (started.thread as { id: string }).id;
+      if (typeof started.model === 'string') activeModel = started.model;
     }
     options.onThread(threadId);
+    let effort = options.effort;
+    if (
+      options.preferHigh &&
+      effort === 'medium' &&
+      activeModel &&
+      (await this.supportsHigh(activeModel))
+    )
+      effort = 'high';
+    if (effort) options.onEffort?.(effort);
     const tid = threadId;
     this.handlers.set(tid, options.onRequest);
     let text = '',
@@ -437,11 +484,16 @@ export class CodexRuntime implements Runtime {
     try {
       const result = await this.request('turn/start', {
         threadId: tid,
+        // The thread sandbox name alone leaves read-only networking disabled.
+        // Apply the policy on each turn, including resumed investigations.
+        ...(sandbox === 'read-only' && options.networkAccess !== undefined
+          ? { sandboxPolicy: { type: 'readOnly', networkAccess: options.networkAccess } }
+          : {}),
         input: [
           { type: 'text', text: options.prompt },
           ...(options.localImages ?? []).map((path) => ({ type: 'localImage', path })),
         ],
-        ...(options.effort ? { effort: options.effort } : {}),
+        ...(effort ? { effort } : {}),
         ...(options.outputSchema ? { outputSchema: options.outputSchema } : {}),
       });
       turnId = (result.turn as { id: string }).id;
@@ -455,14 +507,26 @@ export class CodexRuntime implements Runtime {
   async interrupt(threadId: string, turnId: string) {
     await this.request('turn/interrupt', { threadId, turnId });
   }
+  async terminateBackgroundProcess(threadId: string, processId: string) {
+    const result = await this.request(
+      'thread/backgroundTerminals/terminate',
+      { threadId, processId },
+      5000,
+    );
+    return result.terminated === true;
+  }
   async backgroundProcesses(threadId: string) {
     const entries: unknown[] = [];
     let cursor: string | null = null;
     do {
-      const res = await this.request('thread/backgroundTerminals/list', {
-        threadId,
-        ...(cursor ? { cursor } : {}),
-      });
+      const res = await this.request(
+        'thread/backgroundTerminals/list',
+        {
+          threadId,
+          ...(cursor ? { cursor } : {}),
+        },
+        5000,
+      );
       entries.push(...(res.data as unknown[]));
       cursor = res.nextCursor as string | null;
     } while (cursor);

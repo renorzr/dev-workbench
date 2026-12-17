@@ -75,6 +75,10 @@ export class TestRuntime implements Runtime {
       status,
       error: null,
     });
+    if (options.prompt.startsWith('独立只读失败复核'))
+      return result(
+        JSON.stringify({ decision: 'STOP', evidence: '测试环境没有其他授权步骤', nextStep: '' }),
+      );
     if (options.role === 'MONITOR')
       return result(
         JSON.stringify({

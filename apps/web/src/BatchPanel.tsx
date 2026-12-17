@@ -1,3 +1,4 @@
+import { JobProgress } from './JobProgress';
 import { useState } from 'react';
 import type { DeploymentReview, Snapshot, TestScope } from '@workbench/shared';
 import { api } from './api';
@@ -153,21 +154,23 @@ export function BatchPanel({
       {latest && (pending || latest.status === 'FAILED') && (
         <div role="status" className="batch-progress">
           <ActionNumber id={latest.id} href={base.slice(4) + '/actions/' + latest.id} /> ·{' '}
-          {latest.status === 'FAILED'
-            ? '集成失败'
-            : latest.status === 'PENDING'
-              ? '等待集成'
-              : latest.status === 'PAUSED'
-                ? '已暂停'
-                : latest.status === 'BLOCKED'
-                  ? '集成受阻'
-                  : latest.step === 'CONFLICT'
-                    ? 'Agent 正在解决合并冲突'
-                    : latest.step === 'REGENERATE'
-                      ? 'Agent 正在核对生成文件'
-                      : latest.step === 'REPAIR'
-                        ? 'Agent 正在修复集成问题'
-                        : '正在集成'}{' '}
+          {latest.status === 'RUNNING' ? (
+            <JobProgress
+              compact
+              job={snapshot.jobs.find((j) => j.targetId === latest.id && j.status === 'RUNNING')}
+              action={snapshot.actions.find((a) => a.id === latest.id)}
+            />
+          ) : latest.status === 'FAILED' ? (
+            '集成失败'
+          ) : latest.status === 'PAUSED' ? (
+            '已暂停'
+          ) : latest.status === 'BLOCKED' ? (
+            '集成受阻'
+          ) : latest.status === 'INTERRUPTING' ? (
+            '正在停止'
+          ) : (
+            '等待集成'
+          )}{' '}
           · {Object.keys(latest.inputs).length} 项 ·{' '}
           {latest.scope && regressionScopeLabels[latest.scope]}
           {latest.error && <p className="error-text">{latest.error}</p>}
