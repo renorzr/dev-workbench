@@ -15,6 +15,8 @@ function agentStep(action?: Action) {
     case 'REPAIR':
       return 'Agent 正在修复集成问题';
     default:
+      if (batch.recheck && batch.recheck.commit === batch.commit) return 'Agent 正在补验未通过项';
+      if (batch.incremental) return 'Agent 正在验证增量集成';
       return batch.commit ? 'Agent 正在验证集成结果' : '正在整合固定成果';
   }
 }

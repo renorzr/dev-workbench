@@ -328,6 +328,7 @@ export interface IntegrationPreparationContext {
   includeChanges: boolean;
   workspaceHash: string | null;
   sourceCommit?: string;
+  rebasedCommit?: string;
   mainCommit?: string;
 }
 export interface MainlineDetail {
@@ -372,6 +373,9 @@ export interface Action {
     step?: { kind: BatchStep };
     resolvedFiles?: string[];
     repaired?: boolean;
+    refreshOf?: string;
+    incremental?: { actionId: string; commit: string; changed: string[]; reuseChecks: boolean };
+    recheck?: { commit: string; commands: string[] };
     commit?: string;
   } | null;
   integrationContext?: IntegrationPreparationContext | null;

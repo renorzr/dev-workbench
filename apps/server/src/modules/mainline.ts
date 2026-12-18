@@ -15,6 +15,7 @@ import {
 import { DomainError, emit, id, requireValue, stamp } from '@workbench/core';
 import type { MainlineDetail, TicketIntegration } from '@workbench/shared';
 import { git, gitSnapshot, snapshotHash, freezeWorkingCopy } from '../infrastructure/git.js';
+import { acceptedReplay } from './git-history.js';
 import { Tasks } from './tasks.js';
 import { mainlineIdle, withMainlineLock } from '../infrastructure/mainline-lock.js';
 import { resolve } from 'node:path';
@@ -225,11 +226,14 @@ export class Mainline {
       if (resultCommit) {
         await git(p.repositoryPath, ['cat-file', '-e', `${resultCommit}^{commit}`]);
         detail.containsMain = await this.ancestor(p.repositoryPath, detail.head, resultCommit);
-        detail.state = (await this.ancestor(p.repositoryPath, resultCommit, detail.head))
-          ? 'INCLUDED'
-          : detail.containsMain
-            ? 'FAST_FORWARD'
-            : 'DIVERGED';
+        detail.state =
+          (await this.ancestor(p.repositoryPath, resultCommit, detail.head)) ||
+          (ticketId &&
+            (await acceptedReplay(this.db, p.repositoryPath, ticketId, resultCommit, detail.head)))
+            ? 'INCLUDED'
+            : detail.containsMain
+              ? 'FAST_FORWARD'
+              : 'DIVERGED';
       }
     } catch (error) {
       detail.error = error instanceof Error ? error.message : String(error);

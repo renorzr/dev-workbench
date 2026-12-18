@@ -3354,6 +3354,15 @@ function ActionsPanel({
         {action.reviewBatch && (
           <div className="info-box">
             集成验收 · {Object.keys(action.reviewBatch.inputs).length} 个 Ticket
+            {action.reviewBatch.incremental && (
+              <div>
+                增量集成 · 复用 A-
+                {action.reviewBatch.incremental.actionId.slice(0, 8).toUpperCase()} · 本次变更{' '}
+                {action.reviewBatch.incremental.changed
+                  .map((id) => 'T-' + id.slice(0, 8).toUpperCase())
+                  .join('、')}
+              </div>
+            )}
             {action.reviewBatch.repaired && ' · 已启动自动修复'}
             {!!action.reviewBatch.resolvedFiles?.length && (
               <details>

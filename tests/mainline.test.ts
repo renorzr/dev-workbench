@@ -206,6 +206,10 @@ it('creates a separately tested integrated result while preserving later changes
       .from(ticketResults)
       .where(eq(ticketResults.id, updated.currentResultId!))
       .get()!;
+    expect(
+      await git(f.repositoryPath, ['rev-list', '--count', '--merges', main + '..' + result.commit]),
+    ).toBe('0');
+    expect(await git(f.repositoryPath, ['rev-parse', result.commit + '^'])).toBe(main);
     expect(await git(f.repositoryPath, ['show', `${result.commit}:main-change.txt`])).toBe(
       'new main feature',
     );

@@ -1,3 +1,4 @@
+import { acceptedReplay } from './git-history.js';
 import { StaticPublications } from './static-publications.js';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import {
@@ -202,11 +203,15 @@ export class ResourceCleanup {
       '--verify',
       `${project.defaultBranch}^{commit}`,
     ]);
-    await git(project.repositoryPath, ['merge-base', '--is-ancestor', result.commit, target]).catch(
-      () => {
+    if (!(await acceptedReplay(this.db, project.repositoryPath, ticket.id, result.commit, target)))
+      await git(project.repositoryPath, [
+        'merge-base',
+        '--is-ancestor',
+        result.commit,
+        target,
+      ]).catch(() => {
         throw new Error('验收提交尚未合并到默认分支（squash / cherry-pick 不按已合并自动处理）');
-      },
-    );
+      });
     return { result, target };
   }
   private protectedDeployments(project: Project) {

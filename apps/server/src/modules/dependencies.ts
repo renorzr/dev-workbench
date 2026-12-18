@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { git, gitSnapshot, sameSnapshot } from '../infrastructure/git.js';
 
+import { acceptedReplay, ancestor, resultMessage, ticketSubject } from './git-history.js';
 const identity = {
   GIT_AUTHOR_NAME: 'Workbench',
   GIT_AUTHOR_EMAIL: 'workbench@localhost',
@@ -144,7 +145,13 @@ export class Dependencies {
         .map((e) => summarize(e.ticketId)),
     };
   }
-  async capture(ticketId: string, runId: string, workspaceId: string) {
+  async capture(
+    ticketId: string,
+    runId: string,
+    workspaceId: string,
+    summary?: string,
+    rebasedCommit?: string,
+  ) {
     const workspace = requireValue(
       this.db.select().from(workspaces).where(eq(workspaces.id, workspaceId)).get(),
     );
@@ -160,11 +167,11 @@ export class Dependencies {
         throw new DomainError('WORKSPACE_CHANGED', '验证后源码发生变化，需要重新测试并保存成果');
       return existing;
     }
-    const current = this.db
-      .select()
-      .from(tickets)
-      .where(eq(tickets.id, ticketId))
-      .get()?.currentResultId;
+    const ticket = requireValue(
+      this.db.select().from(tickets).where(eq(tickets.id, ticketId)).get(),
+      'Ticket',
+    );
+    const current = ticket.currentResultId;
     if (current) {
       const previous = this.result(current);
       if (
@@ -175,7 +182,8 @@ export class Dependencies {
     }
     for (const resultId of Object.values(inputs)) {
       const upstream = this.result(resultId);
-      // All integrations must actually be in Git ancestry, including conflict resolutions.
+      if (await acceptedReplay(this.db, workspace.path, upstream.ticketId, upstream.commit, 'HEAD'))
+        continue;
       await git(workspace.path, ['merge-base', '--is-ancestor', upstream.commit, 'HEAD']).catch(
         () => {
           throw new DomainError(
@@ -193,21 +201,43 @@ export class Dependencies {
       await git(workspace.path, ['read-tree', 'HEAD'], undefined, env);
       await git(workspace.path, ['add', '-A', '--', '.'], undefined, env);
       const tree = await git(workspace.path, ['write-tree'], undefined, env);
-      const parents = [
-        ...new Set([snapshot.head, ...(current ? [this.result(current).commit] : [])]),
-      ];
-      const commit = await git(
-        workspace.path,
-        [
-          'commit-tree',
-          tree,
-          ...parents.flatMap((parent) => ['-p', parent]),
-          '-m',
-          `Workbench result for ${ticketId}`,
-        ],
-        undefined,
-        env,
-      );
+      const previous = current ? this.result(current).commit : null;
+      const parents = [snapshot.head];
+      if (rebasedCommit && !(await ancestor(workspace.path, rebasedCommit, snapshot.head)))
+        throw new DomainError('WORKSPACE_CHANGED', '变基后的固定成果不在当前工作区历史中');
+      if (
+        previous &&
+        previous !== snapshot.head &&
+        !rebasedCommit &&
+        !(await acceptedReplay(this.db, workspace.path, ticketId, previous, snapshot.head))
+      ) {
+        if (await ancestor(workspace.path, snapshot.head, previous)) parents[0] = previous;
+        else if (!(await ancestor(workspace.path, previous, snapshot.head))) parents.push(previous);
+      }
+      const description =
+        summary ??
+        this.db.select({ report: runs.report }).from(runs).where(eq(runs.id, runId)).get()?.report
+          ?.summary;
+      const commit =
+        rebasedCommit === snapshot.head &&
+        tree === (await git(workspace.path, ['rev-parse', 'HEAD^{tree}']))
+          ? snapshot.head
+          : await git(
+              workspace.path,
+              [
+                'commit-tree',
+                tree,
+                ...parents.flatMap((parent) => ['-p', parent]),
+                '-m',
+                resultMessage(
+                  ticketId,
+                  ticket.title,
+                  typeof description === 'string' ? description : '',
+                ),
+              ],
+              undefined,
+              env,
+            );
       if (!sameSnapshot(snapshot, await gitSnapshot(workspace.path)))
         throw new DomainError('WORKSPACE_CHANGED', '保存成果期间工作区发生变化，请重新验证');
       const result = {
@@ -238,8 +268,24 @@ export class Dependencies {
         )
       )
         continue;
+      if (await acceptedReplay(this.db, path, result.ticketId, result.commit, 'HEAD')) continue;
+      const ticket = requireValue(
+        this.db.select().from(tickets).where(eq(tickets.id, result.ticketId)).get(),
+      );
       try {
-        await git(path, ['merge', '--no-edit', '--no-ff', result.commit], undefined, identity);
+        await git(
+          path,
+          [
+            'merge',
+            '--no-edit',
+            '--ff',
+            '-m',
+            '集成 ' + ticketSubject(ticket.id, ticket.title),
+            result.commit,
+          ],
+          undefined,
+          identity,
+        );
       } catch (error) {
         if (await git(path, ['ls-files', '--unmerged'])) return; // Developer resolves, then integrates remaining inputs.
         throw error;
@@ -291,7 +337,12 @@ export class Dependencies {
         this.db.select().from(workspaces).where(eq(workspaces.id, run.workspaceId)).get(),
       );
       if (!sameSnapshot(run.resumeContext.snapshot, await gitSnapshot(workspace.path))) continue;
-      const result = await this.capture(ticketId, run.id, run.workspaceId);
+      const result = await this.capture(
+        ticketId,
+        run.id,
+        run.workspaceId,
+        typeof run.report?.summary === 'string' ? run.report.summary : undefined,
+      );
       this.db
         .update(tickets)
         .set({ currentResultId: result.id })

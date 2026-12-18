@@ -179,7 +179,39 @@ export const executionInstructions = `执行与诊断规则：
 - 只有确实缺少用户提供的信息、凭证、授权或外部资源时，调用 workbench_ask_user，通过 Ticket 提出具体必要问题并等待答复。说明已确认的原因、已尝试的措施和用户需要提供什么；测试超时、需要继续排查、是否重试不是用户问题。避免常规审批。
 - BLOCKED 仅由工作台在等待用户答复或无法确认执行已停止时设置。不要用最终 BLOCKED 报告代替提问或诊断。
 - 经实际诊断仍无法完成时，可返回 FAILED，diagnostics 中必须列出观察到的证据、采取的措施、结果以及尚未解决的具体原因。没有根因时明确写未知，不把猜测当结论。未完成验收不得声称 COMPLETED；未运行测试明确标为 NOT_RUN。
+- summary 首句会用作 Git 提交标题。用简洁中文概括实际改动和效果，返工时只写本轮增量，首句不列文件清单。不要以任务编号、完成状态、测试统计开头，勿包含凭据、个人信息或本机路径。
 最终严格输出 JSON：outcome(COMPLETED/BLOCKED/FAILED)、summary、tests([{command,result(PASSED/FAILED/NOT_RUN),details}])、remaining(string[])、diagnostics(string[])。diagnostics 保存实际诊断证据与结果；正常完成时可为空数组。当前 Action 附带验证策略时，还须按策略填写 coverage，不得将未运行的可选测试写成已通过。`;
 export function diagnosticPrompt(round: number, report: ExecutionReport, recent = '') {
   return `第 ${round} 轮继续诊断。上一轮未完成任务，需要继续诊断或复核失败结论，不应仅因测试失败或超时而停止。保持当前任务、工作区、授权及现有修改。先核对上一轮证据，定位尚未解决的具体环节，再采取不同且有依据的措施；不要重做已完成内容或仅重复同一失败操作。确实需要用户提供必要内容时调用 workbench_ask_user。若已充分诊断而仍无法完成，返回带 diagnostics 证据的 FAILED。\n先查明前一轮实际生效的操作，禁止重复提交、推送、付费请求等不可安全重放的操作。复用已通过且输入未变的检查，避免重复生成资源、构建和全量回归。近期证据：${recent}。上一轮报告：${promptExcerpt(JSON.stringify(report), 16000)}`;
+}
+
+// Keep attempts in the raw run output and diagnostics. Only an identical command
+// that actually passed later in the same validation supersedes its earlier failure.
+export function batchChecks(report: ExecutionReport, required: string[] = []): ExecutionReport {
+  const passed = new Set<string>();
+  const diagnostics = [...report.diagnostics];
+  const tests = report.tests
+    .slice()
+    .reverse()
+    .filter((test) => {
+      const cmd = test.command.trim();
+      if (test.result === 'PASSED' && cmd) passed.add(cmd);
+      if (test.result === 'FAILED' && passed.has(cmd)) {
+        diagnostics.push('同一检查重跑已通过，保留早先失败记录：' + JSON.stringify(test));
+        return false;
+      }
+      return true;
+    })
+    .reverse();
+  const missing = required.filter((cmd) => !passed.has(cmd.trim()));
+  if (missing.length && report.outcome === 'COMPLETED') {
+    return {
+      ...report,
+      tests,
+      diagnostics: [...diagnostics, ...missing],
+      outcome: 'FAILED',
+      summary: '补验缺少原检查的通过记录',
+    };
+  }
+  return { ...report, tests, diagnostics };
 }

@@ -23,6 +23,7 @@ import {
   gitSnapshot,
   snapshotHash,
 } from '../infrastructure/git.js';
+import { replay, ticketSubject } from './git-history.js';
 import { Tasks } from './tasks.js';
 import { Dependencies } from './dependencies.js';
 
@@ -168,7 +169,18 @@ export class Preparations {
         `refs/workbench/preparations/${actionId}`,
         sourceCommit,
       ]);
-      context = { ...context, sourceCommit, mainCommit };
+      const rebased =
+        !context.includeChanges && !Object.keys(state.inputs).length
+          ? await replay(project.repositoryPath, sourceCommit, mainCommit)
+          : undefined;
+      if (rebased)
+        await git(project.repositoryPath, [
+          'update-ref',
+          'refs/workbench/preparations/' + actionId,
+          rebased.commit,
+          sourceCommit,
+        ]);
+      context = { ...context, sourceCommit, mainCommit, rebasedCommit: rebased?.commit };
       this.db
         .update(actions)
         .set({ integrationContext: context })
@@ -196,17 +208,34 @@ export class Preparations {
     // this action's exact branch/path; never reset its conflict resolutions.
     const registered = await git(project.repositoryPath, ['worktree', 'list', '--porcelain', '-z']);
     if (!registered.split('\0').includes(`worktree ${path}`))
-      await addWorktree(project.repositoryPath, path, branch, requireValue(context.sourceCommit));
+      await addWorktree(
+        project.repositoryPath,
+        path,
+        branch,
+        context.rebasedCommit ?? requireValue(context.sourceCommit),
+      );
     if ((await git(path, ['symbolic-ref', '--short', 'HEAD'])) !== branch)
       throw new DomainError('WORKSPACE_CHANGED', '集成工作区分支与任务不一致');
     const mainCommit = requireValue(context.mainCommit);
     try {
-      await git(path, ['merge', '--no-edit', '--no-ff', mainCommit], undefined, {
-        GIT_AUTHOR_NAME: 'Workbench',
-        GIT_AUTHOR_EMAIL: 'workbench@localhost',
-        GIT_COMMITTER_NAME: 'Workbench',
-        GIT_COMMITTER_EMAIL: 'workbench@localhost',
-      });
+      await git(
+        path,
+        [
+          'merge',
+          '--no-edit',
+          '--ff',
+          '-m',
+          '同步主分支，保留 ' + ticketSubject(ticket.id, ticket.title),
+          mainCommit,
+        ],
+        undefined,
+        {
+          GIT_AUTHOR_NAME: 'Workbench',
+          GIT_AUTHOR_EMAIL: 'workbench@localhost',
+          GIT_COMMITTER_NAME: 'Workbench',
+          GIT_COMMITTER_EMAIL: 'workbench@localhost',
+        },
+      );
     } catch (error) {
       if (!(await git(path, ['ls-files', '--unmerged']))) throw error;
     }
@@ -217,7 +246,7 @@ export class Preparations {
       ticketId: ticket.id,
       path,
       branch,
-      baseCommit: requireValue(context.sourceCommit),
+      baseCommit: context.rebasedCommit ?? requireValue(context.sourceCommit),
       kind: 'WORKTREE',
       resourceStatus: 'ACTIVE' as const,
       cleanupReason: null,

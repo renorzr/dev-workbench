@@ -635,3 +635,33 @@ it('recovers a truncated final response without starting a new worktree', async 
     await f.close();
   }
 });
+
+import {
+  batchChecks,
+  validateActionReport,
+  type ExecutionReport,
+} from '../apps/server/src/modules/execution-policy.js';
+it('only supersedes failures on a later passing rerun of the same batch command', () => {
+  const ok = { command: 'check', result: 'PASSED' as const, details: 'ok' };
+  const fail = { ...ok, result: 'FAILED' as const, details: 'bad probe' };
+  const report: ExecutionReport = {
+    outcome: 'COMPLETED',
+    summary: 'done',
+    diagnostics: [],
+    remaining: [],
+    tests: [fail, ok],
+  };
+  const rerun = batchChecks(report);
+  expect(rerun.tests).toEqual([ok]);
+  expect(rerun.diagnostics[0]).toContain('bad probe');
+  for (const tests of [
+    [ok, fail],
+    [fail, { ...ok, command: 'other' }],
+    [{ ...fail, result: 'NOT_RUN' as const }, ok],
+  ]) {
+    expect(validateActionReport(batchChecks({ ...report, tests }), 'TARGETED', true).outcome).toBe(
+      'FAILED',
+    );
+  }
+  expect(batchChecks(report, ['other']).outcome).toBe('FAILED');
+});

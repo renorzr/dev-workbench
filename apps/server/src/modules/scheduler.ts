@@ -1,4 +1,5 @@
 import { collaborations } from '@workbench/database';
+import { acceptedReplay } from './git-history.js';
 import { Studio, waiting, activeSession } from './studio.js';
 import {
   assetContext,
@@ -47,6 +48,7 @@ import {
   ticketTestInstructions,
   validateTicketReport,
   validateActionReport,
+  batchChecks,
   executionOutputSchema,
   executionResumeInstructions,
   type ExecutionReport,
@@ -419,12 +421,25 @@ export class Scheduler {
   }
   private async mergeMain(path: string, main: string) {
     try {
-      await git(path, ['merge', '--no-overwrite-ignore', '--no-edit', '--no-ff', main], undefined, {
-        GIT_AUTHOR_NAME: 'Workbench',
-        GIT_AUTHOR_EMAIL: 'workbench@localhost',
-        GIT_COMMITTER_NAME: 'Workbench',
-        GIT_COMMITTER_EMAIL: 'workbench@localhost',
-      });
+      await git(
+        path,
+        [
+          'merge',
+          '--no-overwrite-ignore',
+          '--no-edit',
+          '--ff',
+          '-m',
+          '同步最新主分支 ' + main.slice(0, 10),
+          main,
+        ],
+        undefined,
+        {
+          GIT_AUTHOR_NAME: 'Workbench',
+          GIT_AUTHOR_EMAIL: 'workbench@localhost',
+          GIT_COMMITTER_NAME: 'Workbench',
+          GIT_COMMITTER_EMAIL: 'workbench@localhost',
+        },
+      );
     } catch (error) {
       if (!(await git(path, ['ls-files', '--unmerged']))) throw error;
     }
@@ -482,11 +497,21 @@ export class Scheduler {
         previous && job.jobType === 'TICKET'
           ? this.tasks.ticket(job.targetId).currentResultId
           : Object.values(inputs)[0];
+      const source = seed ? dependencies.result(seed) : null;
+      const useMain =
+        source &&
+        (await acceptedReplay(
+          this.db,
+          project.repositoryPath,
+          source.ticketId,
+          source.commit,
+          'refs/heads/' + project.defaultBranch,
+        ));
       const baseCommit = await addWorktree(
         project.repositoryPath,
         path,
         branch,
-        seed ? dependencies.result(seed).commit : project.defaultBranch,
+        source && !useMain ? source.commit : project.defaultBranch,
       );
       workspace = {
         id: workspaceId,
@@ -1044,6 +1069,8 @@ export class Scheduler {
         )
           throw new DomainError('WORKSPACE_CHANGED', '收尾期间工作区发生变化，已停止复用');
         let report: ExecutionReport;
+        let retryChecks: string[] = [];
+        let parsedSummary: string | undefined;
         if (pendingReview) {
           if (snapshotHash(after) !== pendingReview.snapshot)
             throw new DomainError('WORKSPACE_CHANGED', '只读复核期间工作区发生变化，已停止');
@@ -1093,7 +1120,23 @@ export class Scheduler {
                   tests: [],
                 }
               : parsed.data;
+          parsedSummary = report.summary;
           report.summary = appendAttachments(report.summary, result.attachments.join('\n'));
+          if (batch && !stage && action?.testScope !== 'NONE') {
+            const required =
+              batch.recheck && batch.recheck.commit === batch.commit ? batch.recheck.commands : [];
+            report = batchChecks(report, required);
+            if (
+              report.outcome === 'COMPLETED' &&
+              !required.length &&
+              !report.coverage?.omitted.some((i) => i.required) &&
+              report.tests.every((t) => t.result !== 'NOT_RUN') &&
+              (action?.testScope !== 'FULL' ||
+                (report.coverage?.scope === 'FULL' && report.coverage.covered.length))
+            ) {
+              retryChecks = report.tests.filter((t) => t.result === 'FAILED').map((t) => t.command);
+            }
+          }
           report = ticketPolicy
             ? validateTicketReport(report, ticketPolicy.scope)
             : validateActionReport(
@@ -1217,7 +1260,13 @@ export class Scheduler {
                 throw new DomainError('RESULT_CHANGED', '重新验证期间原成果或 Ticket 状态发生变化');
             }
             completedResultId = (
-              await new Dependencies(this.db).capture(resultTicketId, run.id, workspace.id)
+              await new Dependencies(this.db).capture(
+                resultTicketId,
+                run.id,
+                workspace.id,
+                parsedSummary,
+                preparation?.rebasedCommit,
+              )
             ).id;
           } catch (error) {
             const reason = error instanceof Error ? error.message : String(error);
@@ -1300,6 +1349,7 @@ export class Scheduler {
           !exhausted &&
           !waitingForUser &&
           (!action?.validationOnly || !!stage) &&
+          !(stage?.kind === 'REPAIR' && !after.status) &&
           report.outcome !== 'COMPLETED' &&
           followUp('执行', after)
         )
@@ -1307,13 +1357,31 @@ export class Scheduler {
         if (batch && !waitingForUser && !exhausted) {
           started = false;
           let reason = '';
+          if (
+            !stage &&
+            report.outcome === 'FAILED' &&
+            retryChecks.length &&
+            (await this.batches.recheck(job.targetId, workspace, retryChecks))
+          ) {
+            run = this.continueDiagnosis(
+              job,
+              run,
+              workspace,
+              report,
+              after,
+              round + 1,
+              '报告仍含失败记录，仅补验未闭合项，不修改业务代码',
+              run.threadId ?? undefined,
+            );
+            continue;
+          }
           if (stage && report.outcome === 'COMPLETED') {
             try {
-              await this.batches.advance(job.targetId, workspace);
+              await this.batches.advance(job.targetId, workspace, parsedSummary);
             } catch (error) {
               if (
                 !(error instanceof DomainError) ||
-                !['BATCH_CONFLICT', 'BATCH_UNRESOLVED', 'BATCH_DIRTY'].includes(error.code)
+                !['BATCH_CONFLICT', 'BATCH_DIRTY'].includes(error.code)
               )
                 throw error;
               report = {

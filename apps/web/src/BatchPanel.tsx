@@ -50,6 +50,7 @@ export function BatchPanel({
     ['PENDING', 'RUNNING', 'CLAIMED', 'PAUSED', 'BLOCKED', 'INTERRUPTING'].includes(latest.status);
   const disabled = busy || pending || !review || !!(submitted && submitted !== latest?.id);
   const deployed = batch?.inputs ?? (live?.resultId ? { [live.ticketId]: live.resultId } : {});
+  const waiting = review?.locked ? Object.keys(deployed).filter((id) => !ids.includes(id)) : [];
   const selected = (selection ?? (review?.locked ? Object.keys(deployed) : ids)).filter((k) =>
     ids.includes(k),
   );
@@ -176,6 +177,17 @@ export function BatchPanel({
           {latest.error && <p className="error-text">{latest.error}</p>}
         </div>
       )}
+      {!!waiting.length && !pending && (
+        <p className="muted" role="status">
+          等待本批次 {waiting.length} 项恢复待验收后一起集成
+          {waiting.map((id) => (
+            <a key={id} href={'/projects/' + project.id + '/tickets/' + id}>
+              {' '}
+              T-{id.slice(0, 8).toUpperCase()}
+            </a>
+          ))}
+        </p>
+      )}
       <div className="batch-summary">
         <strong>
           待验收 · 已选 {selected.length} / {items.length}
@@ -220,9 +232,11 @@ export function BatchPanel({
         {!items.length && <p className="muted">暂无待验收成果</p>}
       </div>
       <p className="muted">
-        {project.reviewBatchSize
-          ? '累计 ' + project.reviewBatchSize + ' 个新成果或开发队列空闲时自动集成。'
-          : '当前逐个部署。'}
+        {review?.locked
+          ? '锁定期间只自动更新本批次。等所有修改完成后一起集成部署并锁定新版，其他 Ticket 暂不加入。'
+          : project.reviewBatchSize
+            ? '累计 ' + project.reviewBatchSize + ' 个新成果或开发队列空闲时自动集成。'
+            : '当前逐个部署。'}
         合并冲突由开发 Agent
         在独立工作区处理。手动集成成功后锁定版本。勾选会带上依赖，取消上游会同时移除依赖它的项。
       </p>

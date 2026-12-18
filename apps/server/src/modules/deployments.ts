@@ -17,6 +17,7 @@ import { dirname, resolve, relative, isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { gitFile, gitSnapshot, sameSnapshot } from '../infrastructure/git.js';
 import { Dependencies } from './dependencies.js';
+import { reviewAllowed } from './batch-review.js';
 import { Mainline } from './mainline.js';
 import { currentSteps, milestones } from './deployment-activity.js';
 import type { JobDeployment } from '@workbench/shared';
@@ -661,7 +662,7 @@ export class Deployments {
       tx.update(projects)
         .set({
           currentDeploymentId: d.id,
-          reviewLockId: batch?.manual ? d.id : null,
+          reviewLockId: batch?.manual || batch?.refreshOf ? d.id : null,
           updatedAt: Date.now(),
         })
         .where(eq(projects.id, d.projectId))
@@ -731,7 +732,7 @@ export class Deployments {
             ?.reviewBatch,
         )
       : null;
-    if (p.acceptingBatchId || (p.reviewLockId && !batch?.manual))
+    if (p.acceptingBatchId || !reviewAllowed(p, batch))
       throw new DomainError('REVIEW_LOCKED', '验收版本已锁定，请先在集成验收面板解锁');
     if (batch)
       for (const [key, rid] of Object.entries(batch.inputs)) {

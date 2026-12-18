@@ -55,6 +55,15 @@ it('publishes at three while queued, flushes the tail, isolates exclusions and a
     const original = await git(f.repositoryPath, ['rev-parse', 'HEAD']);
     const first = await wait(1);
     expect(Object.keys(first.inputs)).toHaveLength(3);
+    expect(Object.keys(first.rebased ?? {})).toHaveLength(2);
+    expect(
+      await git(f.repositoryPath, [
+        'rev-list',
+        '--count',
+        '--merges',
+        original + '..' + first.commit,
+      ]),
+    ).toBe('0');
     const second = await wait(2);
     expect(Object.keys(second.inputs)).toHaveLength(4);
     expect(log.indexOf('batch')).toBe(3);
@@ -79,6 +88,9 @@ it('publishes at three while queued, flushes the tail, isolates exclusions and a
     expect(await git(f.repositoryPath, ['ls-files', 'feature-*'])).toBe(
       'feature-1\nfeature-3\nfeature-4',
     );
+    for (const tid of Object.keys(selected)) {
+      expect((await f.w.acceptances.detail(tid)).includedInDefaultBranch).toBe(true);
+    }
     expect(f.w.tasks.ticket(ts[1]!.id).status).toBe('REVIEW');
     expect(f.w.tasks.ticket(last.id).status).toBe('REVIEW');
     expect(
@@ -366,3 +378,179 @@ it.each(['markers', 'unrelated'])(
   },
   35000,
 );
+
+it('extends the locked preview with only a revised ticket and rechecks a failed probe once', async () => {
+  let revised = false;
+  const f = await fixture(async (o) => {
+    if (o.role === 'DEVELOPER' && !o.prompt.includes('验证补测：仅运行检查')) {
+      const name = o.prompt.includes('camera-edit') ? 'camera' : 'translation';
+      await writeFile(join(o.cwd, name), revised ? 'revision' : name);
+    }
+  });
+  const site = await reviewSite(f.repositoryPath, f.root);
+  try {
+    const p = f.project.id,
+      service = f.w.scheduler.batches;
+    const create = (title: string) =>
+      f.w.tasks.createTicket(p, {
+        title,
+        description: title,
+        executionAuthorization: 'AUTHORIZED',
+      });
+    const a = create('camera-edit'),
+      b = create('translation-edit');
+    const inputs = () =>
+      Object.fromEntries([a, b].map((t) => [t.id, f.w.tasks.ticket(t.id).currentResultId!]));
+    await until(() => [a, b].every((t) => f.w.tasks.ticket(t.id).status === 'REVIEW'));
+    f.store.db.update(projects).set({ deploymentMode: 'AUTO' }).run();
+    const first = service.request(p, inputs(), 'TARGETED');
+    await until(() => f.w.tasks.action(first.id).status === 'COMPLETED', 15000);
+    const previous = f.w.tasks.action(first.id).reviewBatch!;
+    const current = f.w.projects.get(p).currentDeploymentId!;
+    if (!f.w.projects.get(p).reviewLockId) service.lock(p, current, true);
+    const runtime = await f.w.runtimes.start(p),
+      original = runtime.run.bind(runtime);
+    const prompts: string[] = [];
+    runtime.run = async (o) => {
+      const result = await original(o);
+      if (o.role === 'DEVELOPER' && o.prompt.includes('验证补测：仅运行检查')) {
+        prompts.push(o.prompt);
+        if (prompts.length === 1) {
+          const report = JSON.parse(result.text);
+          report.tests = [
+            { command: 'test', result: 'FAILED', details: 'temporary assertion was incorrect' },
+          ];
+          result.text = JSON.stringify(report);
+        }
+      }
+      return result;
+    };
+    revised = true;
+    f.w.tasks.requestChanges(a.id, 'revise camera');
+    await until(
+      () => f.w.tasks.ticket(a.id).status === 'REVIEW' && inputs()[a.id] !== previous.inputs[a.id],
+    );
+    const refresh = () =>
+      f.store.db
+        .select()
+        .from(actions)
+        .all()
+        .find((row) => row.reviewBatch?.refreshOf === current);
+    await until(() => !!refresh());
+    const next = refresh()!;
+    await until(() => ['COMPLETED', 'FAILED'].includes(f.w.tasks.action(next.id).status), 15000);
+    const done = f.w.tasks.action(next.id);
+    expect(done.status).toBe('COMPLETED');
+    expect(done.reviewBatch?.incremental).toMatchObject({
+      actionId: first.id,
+      commit: previous.commit,
+      changed: [a.id],
+      reuseChecks: true,
+    });
+    expect(
+      await git(f.repositoryPath, [
+        'diff',
+        '--name-only',
+        previous.commit!,
+        done.reviewBatch!.commit!,
+      ]),
+    ).toBe('camera');
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain('仅补验以下');
+    expect(done.reviewBatch?.repaired).toBeFalsy();
+    expect(done.reviewBatch?.manual).toBe(false);
+    expect(f.w.projects.get(p).reviewLockId).toBe(f.w.projects.get(p).currentDeploymentId);
+    expect(f.w.projects.get(p).reviewLockId).not.toBe(current);
+  } finally {
+    await f.close();
+    await site.close();
+  }
+}, 40000);
+
+it('coalesces locked revisions across the queue even at threshold, excluding unrelated results', async () => {
+  let revised = false;
+  const f = await fixture(async (o) => {
+    if (o.role !== 'DEVELOPER' || o.prompt.includes('验证补测：仅运行检查')) return;
+    const name = o.prompt.match(/member-[abc]/)?.[0] ?? 'outsider';
+    await writeFile(join(o.cwd, name), revised ? 'new' : 'old');
+  });
+  const site = await reviewSite(f.repositoryPath, f.root);
+  try {
+    const p = f.project.id,
+      service = f.w.scheduler.batches,
+      db = f.store.db;
+    const create = (title: string) =>
+      f.w.tasks.createTicket(p, {
+        title,
+        description: title,
+        executionAuthorization: 'AUTHORIZED',
+      });
+    const members = ['member-a', 'member-b', 'member-c'].map(create);
+    const inputs = () =>
+      Object.fromEntries(members.map((t) => [t.id, f.w.tasks.ticket(t.id).currentResultId!]));
+    const batches = () =>
+      db
+        .select()
+        .from(actions)
+        .all()
+        .filter((a) => a.reviewBatch);
+    await until(() => members.every((t) => f.w.tasks.ticket(t.id).status === 'REVIEW'), 12000);
+    db.update(projects).set({ deploymentMode: 'AUTO', reviewBatchSize: 1 }).run();
+    const old = inputs();
+    const first = service.request(p, old, 'TARGETED');
+    await until(() => f.w.tasks.action(first.id).status === 'COMPLETED', 15000);
+    const lock = f.w.projects.get(p).reviewLockId!;
+    const extra = create('unrelated');
+    await until(() => f.w.tasks.ticket(extra.id).status === 'REVIEW');
+    expect(f.w.tasks.ticket(extra.id).needsBatch).toBe(true);
+    revised = true;
+    const [a, b] = members;
+    // Hold the second revision in planning while the first finishes.
+    const analyze = f.w.tasks.onTicketCreated!;
+    f.w.tasks.onTicketCreated = (id) => {
+      if (id !== b!.id) analyze(id);
+    };
+    f.w.tasks.requestChanges(b!.id, 'second');
+    f.w.tasks.requestChanges(a!.id, 'first');
+    await until(
+      () => f.w.tasks.ticket(a!.id).status === 'REVIEW' && inputs()[a!.id] !== old[a!.id],
+    );
+    service.schedule(p);
+    expect(batches()).toHaveLength(1);
+    expect(f.w.projects.get(p).reviewLockId).toBe(lock);
+    const pump = f.w.tasks.onQueued;
+    f.w.tasks.onQueued = undefined;
+    analyze(b!.id);
+    await until(() => f.w.tasks.ticket(b!.id).status === 'QUEUED');
+    service.schedule(p);
+    expect(batches()).toHaveLength(1);
+    expect(f.w.projects.get(p).reviewLockId).toBe(lock);
+    f.w.tasks.onQueued = pump;
+    await f.w.scheduler.pump(p);
+    await until(
+      () =>
+        batches().some((row) => row.reviewBatch?.refreshOf === lock && row.status === 'COMPLETED'),
+      20000,
+    );
+    service.schedule(p);
+    expect(batches()).toHaveLength(2);
+    const refresh = batches().find((row) => row.id !== first.id)!;
+    expect(refresh.reviewBatch?.inputs).toEqual(inputs());
+    expect(
+      await git(f.repositoryPath, [
+        'rev-list',
+        '--count',
+        '--merges',
+        refresh.reviewBatch!.base + '..' + refresh.reviewBatch!.commit,
+      ]),
+    ).toBe('0');
+    expect(new Set(refresh.reviewBatch?.incremental?.changed)).toEqual(new Set([a!.id, b!.id]));
+    expect(f.w.tasks.ticket(extra.id).needsBatch).toBe(true);
+    expect(f.w.projects.get(p).reviewLockId).not.toBe(lock);
+    expect(f.w.projects.get(p).reviewLockId).toBe(f.w.projects.get(p).currentDeploymentId);
+    expect(await readFile(site.builds, 'utf8')).toBe('2');
+  } finally {
+    await f.close();
+    await site.close();
+  }
+}, 50000);

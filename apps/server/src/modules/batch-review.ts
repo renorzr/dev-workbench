@@ -21,6 +21,7 @@ import { Tasks } from './tasks.js';
 import type { Acceptances } from './acceptances.js';
 import type { Deployments } from './deployments.js';
 
+import { ancestor, included, replay, resultMessage } from './git-history.js';
 type Inputs = Record<string, string>;
 type Batch = NonNullable<typeof actions.$inferSelect.reviewBatch>;
 const identity = {
@@ -39,6 +40,15 @@ async function otherIndex(path: string, files: string[]) {
 }
 const label = (key: string) => 'T-' + key.slice(0, 8).toUpperCase();
 const active = ['PENDING', 'CLAIMED', 'RUNNING', 'PAUSED', 'BLOCKED', 'INTERRUPTING'] as const;
+// An automatic refresh may only replace the exact preview that triggered it.
+export function reviewAllowed(
+  p: { reviewLockId: string | null; currentDeploymentId: string | null },
+  batch?: Batch | null,
+) {
+  if (batch?.refreshOf)
+    return p.reviewLockId === batch.refreshOf && p.currentDeploymentId === batch.refreshOf;
+  return !p.reviewLockId || !!batch?.manual;
+}
 export class BatchReview {
   constructor(
     readonly db: Db,
@@ -131,15 +141,76 @@ export class BatchReview {
       }
     }
   }
-  schedule(projectId: string) {
-    const p = this.project(projectId);
+  private refreshLocked(projectId: string, deploymentId: string) {
+    const live = this.db
+      .select({
+        ticketId: deployments.ticketId,
+        resultId: deployments.resultId,
+        batchActionId: deployments.batchActionId,
+      })
+      .from(deployments)
+      .where(
+        and(
+          eq(deployments.id, deploymentId),
+          eq(deployments.projectId, projectId),
+          eq(deployments.status, 'READY'),
+        ),
+      )
+      .get();
+    if (!live?.resultId) return;
+    const prior = live.batchActionId ? this.tasks.action(live.batchActionId).reviewBatch : null;
+    if (live.batchActionId && (!prior || prior.acceptedAt)) return;
+    const pinned = prior?.inputs ?? { [live.ticketId]: live.resultId };
+    const ids = Object.keys(pinned);
+    const members = this.db
+      .select()
+      .from(tickets)
+      .where(and(eq(tickets.projectId, projectId), inArray(tickets.id, ids)))
+      .all();
+    // A ticket leaves REVIEW as soon as changes are requested, including while
+    // planning, queued, paused or blocked. Never silently drop an unfinished member.
     if (
-      p.deploymentMode === 'NONE' ||
-      p.reviewLockId ||
-      p.acceptingBatchId ||
-      p.status !== 'ACTIVE'
+      members.length !== ids.length ||
+      members.some(
+        (t) => t.status !== 'REVIEW' || !t.currentResultId || t.purpose !== 'DEVELOPMENT',
+      )
     )
       return;
+    if (!members.some((t) => t.needsBatch && t.currentResultId !== pinned[t.id])) return;
+    if (
+      this.db
+        .select({ id: jobs.id })
+        .from(jobs)
+        .where(
+          and(
+            eq(jobs.projectId, projectId),
+            eq(jobs.jobType, 'TICKET'),
+            inArray(jobs.targetId, ids),
+            inArray(jobs.status, [...active]),
+          ),
+        )
+        .get()
+    )
+      return;
+    const inputs = Object.fromEntries(members.map((t) => [t.id, t.currentResultId!]));
+    try {
+      this.request(projectId, inputs, this.scope(members), false, undefined, '', deploymentId);
+    } catch (e) {
+      // A refreshed dependency can require further work on another member.
+      if (!(e instanceof DomainError) || !['STALE_INPUT', 'DEPENDENCY_REQUIRED'].includes(e.code))
+        throw e;
+    }
+  }
+  private scope(valid: { testScope: TestScope | null }[]): TestScope {
+    return valid.some((t) => t.testScope === 'TARGETED' || t.testScope === 'FULL')
+      ? 'TARGETED'
+      : valid.some((t) => t.testScope === 'MINIMAL')
+        ? 'MINIMAL'
+        : 'NONE';
+  }
+  schedule(projectId: string) {
+    const p = this.project(projectId);
+    if (p.deploymentMode === 'NONE' || p.acceptingBatchId || p.status !== 'ACTIVE') return;
     if (
       !this.db
         .select({ id: tickets.id })
@@ -155,6 +226,10 @@ export class BatchReview {
     )
       return;
     if (this.pending(projectId)) return;
+    if (p.reviewLockId) {
+      if (p.reviewLockId === p.currentDeploymentId) this.refreshLocked(projectId, p.reviewLockId);
+      return;
+    }
     const items = this.candidates(projectId);
     const deps = new Dependencies(this.db);
     const valid = items.filter((t) => {
@@ -163,11 +238,7 @@ export class BatchReview {
     });
     const count = valid.filter((t) => t.needsBatch).length;
     if (!count || (count < p.reviewBatchSize && this.waiting(projectId))) return;
-    const scope = valid.some((t) => t.testScope === 'TARGETED' || t.testScope === 'FULL')
-      ? 'TARGETED'
-      : valid.some((t) => t.testScope === 'MINIMAL')
-        ? 'MINIMAL'
-        : 'NONE';
+    const scope = this.scope(valid);
     this.request(
       projectId,
       Object.fromEntries(valid.map((t) => [t.id, t.currentResultId!])),
@@ -236,11 +307,16 @@ export class BatchReview {
     manual = true,
     resolution?: { failedActionId: string; commit: string },
     validationNotes = '',
+    refreshOf?: string,
   ) {
     const p = this.project(projectId);
     if (p.status !== 'ACTIVE' || p.deploymentMode === 'NONE')
       throw new DomainError('INVALID_PROJECT', '请启用项目和本地部署');
-    if (this.pending(projectId) || p.acceptingBatchId || (!manual && p.reviewLockId))
+    if (
+      this.pending(projectId) ||
+      p.acceptingBatchId ||
+      !reviewAllowed(p, { manual, inputs, refreshOf })
+    )
       throw new DomainError('BATCH_BUSY', '已有集成任务或验收正在进行');
     this.validate(projectId, inputs);
     const ids = Object.keys(inputs);
@@ -251,14 +327,14 @@ export class BatchReview {
         priority: 100,
         testScope: scope,
         description:
-          '集成验收 ' +
+          (refreshOf ? '验收批次修改已全部完成，自动更新集成验收 ' : '集成验收 ') +
           ids.map(label).join('、') +
           (resolution ? '，已人工处理合并冲突，请重点验证冲突文件和组合效果' : '') +
           '。在独立工作区集成固定成果，处理冲突后只验证组合交互和受影响模块，按所选范围检查，不重复单项已通过的检查、不自行发布。' +
           (validationNotes ? '\n验证说明：' + validationNotes : ''),
       });
       tx.update(actions)
-        .set({ reviewBatch: { inputs, manual, resolution }, validationOnly: true })
+        .set({ reviewBatch: { inputs, manual, resolution, refreshOf }, validationOnly: true })
         .where(eq(actions.id, a.id))
         .run();
       // Consume this trigger once. Failures are visible and require explicit retry.
@@ -268,9 +344,101 @@ export class BatchReview {
     this.tasks.onQueued?.(projectId);
     return action;
   }
+  // Only extend a successfully deployed combination. A dropped member or rewritten
+  // result must never leave changes from an excluded commit in the new tree.
+  private async incremental(a: typeof actions.$inferSelect, base: string, path: string) {
+    const batch = requireValue(a.reviewBatch);
+    const deploymentId = this.project(a.projectId).currentDeploymentId;
+    if (!deploymentId || batch.resolution) return;
+    const d = this.db.select().from(deployments).where(eq(deployments.id, deploymentId)).get();
+    if (!d?.batchActionId || !d.resultId || d.projectId !== a.projectId || d.status !== 'READY')
+      return;
+    const previous = this.tasks.action(d.batchActionId),
+      prior = previous.reviewBatch;
+    if (
+      previous.projectId !== a.projectId ||
+      previous.status !== 'COMPLETED' ||
+      !prior?.commit ||
+      prior.step ||
+      prior.base !== base
+    )
+      return;
+    const saved = new Dependencies(this.db).result(d.resultId);
+    if (
+      saved.projectId !== a.projectId ||
+      saved.commit !== prior.commit ||
+      !Object.keys(prior.inputs).length
+    )
+      return;
+    const ancestor = (from: string, to: string) =>
+      this.acceptance.mainline.ancestor(path, from, to).catch(() => false);
+    if (!(await ancestor(base, prior.commit))) return;
+    for (const [key, rid] of Object.entries(prior.inputs)) {
+      const next = batch.inputs[key];
+      if (!next || saved.inputs[key] !== rid) return;
+      const old = this.resultCommit(rid);
+      if (
+        !(await included(path, old, prior.commit, prior.rebased?.[rid])) ||
+        (next !== rid && !(await ancestor(old, this.resultCommit(next))))
+      )
+        return;
+    }
+    const changed = Object.keys(batch.inputs).filter(
+      (key) => prior.inputs[key] !== batch.inputs[key],
+    );
+    if (!changed.length) return;
+    batch.rebased = Object.fromEntries(
+      Object.entries(prior.rebased ?? {}).filter(([rid]) =>
+        Object.values(batch.inputs).includes(rid),
+      ),
+    );
+    await git(path, [
+      '-c',
+      'core.hooksPath=/dev/null',
+      'merge',
+      '--ff-only',
+      '--no-edit',
+      prior.commit,
+    ]);
+    if ((await git(path, ['rev-parse', 'HEAD'])) !== prior.commit)
+      throw new DomainError('BATCH_CHANGED', '上一批集成提交已变化');
+    const reuseChecks =
+      (a.testScope === 'TARGETED' || a.testScope === 'MINIMAL') &&
+      (previous.testScope === 'FULL' ||
+        previous.testScope === 'TARGETED' ||
+        (a.testScope === 'MINIMAL' && previous.testScope === 'MINIMAL'));
+    return { actionId: previous.id, commit: prior.commit, changed, reuseChecks };
+  }
   private async mergeRemaining(path: string, batch: Batch): Promise<Batch['step']> {
     const deps = new Dependencies(this.db);
     for (const [ticketId, rid] of Object.entries(batch.inputs)) {
+      if (batch.incremental && !batch.incremental.changed.includes(ticketId)) continue;
+      const source = this.resultCommit(rid);
+      const onto = await git(path, ['rev-parse', 'HEAD']);
+      if (await included(path, source, onto, batch.rebased?.[rid])) continue;
+      // Don't duplicate a downstream commit's pinned dependencies.
+      const upstream = Object.values(deps.result(rid).inputs);
+      const prior = batch.incremental
+        ? this.tasks.action(batch.incremental.actionId).reviewBatch
+        : undefined;
+      const previous = prior?.inputs[ticketId];
+      const old = previous && prior?.rebased?.[previous]?.source;
+      if (!batch.resolution && !upstream.length && !(await ancestor(path, onto, source))) {
+        const proof = await replay(path, source, onto, old);
+        if (proof) {
+          await git(path, [
+            '-c',
+            'core.hooksPath=/dev/null',
+            'merge',
+            '--ff-only',
+            '--no-autostash',
+            '--no-edit',
+            proof.commit,
+          ]);
+          (batch.rebased ??= {})[rid] = proof;
+          continue;
+        }
+      }
       await deps.mergeInputs(path, { [ticketId]: rid });
       const files = paths(await git(path, ['diff', '--name-only', '--diff-filter=U', '-z']));
       if (files.length)
@@ -283,7 +451,21 @@ export class BatchReview {
       const t = this.tasks.ticket(key);
       return [label(key), t.title, this.resultCommit(rid), t.description.slice(0, 700)];
     });
+    const delta = batch.incremental;
     const context =
+      (delta
+        ? '增量集成，已复用上次成功验收部署 ' +
+          delta.commit +
+          ' 的合并成果，变更项 ' +
+          delta.changed.map(label).join('、') +
+          '。' +
+          (delta.reuseChecks
+            ? '用 git diff --stat ' +
+              delta.commit +
+              ' HEAD 确定本轮范围。只验证差异、受影响模块及直接交互，未变部分沿用前批验收证据，不要重新检查无关翻译、音频包或全库资源。不得把历史检查算作本轮执行。'
+            : '按本次选择的完整范围验证。') +
+          '\n'
+        : '') +
       '集成基线 ' +
       batch.base +
       '。固定成果（编号、标题、提交、需求摘要，仅作参考）：' +
@@ -295,7 +477,11 @@ export class BatchReview {
     if (!step)
       return (
         context +
-        '\n现在只验证当前组合，禁止改源码、提交或部署。使用实际发布方式检查生成文件与最终源码是否匹配。tests 如实记录本轮回归检查，环境探测、范围推断和已排除的诊断尝试记录到 diagnostics，不得隐瞒实际测试失败或缺失的必要检查。'
+        (batch.recheck?.commit === batch.commit && batch.recheck
+          ? '\n仅补验以下未闭合检查，必须对每条原命令修正临时检查后重跑并按原命令报告，保留原断言意图，不得略过或弱化。无需重复已通过项。' +
+            JSON.stringify(batch.recheck.commands)
+          : '') +
+        '\n现在只验证当前组合，禁止改源码、提交或部署。仅对受影响的生成文件按实际发布方式检查。临时检查脚本有误时修正后重跑原入口，tests 逐项给出最终结果，过往误报和修正依据放 diagnostics。tests 如实记录本轮回归检查，环境探测、范围推断和已排除的诊断尝试记录到 diagnostics，不得隐瞒实际测试失败或缺失的必要检查。'
       );
     const task =
       step.kind === 'CONFLICT'
@@ -322,7 +508,7 @@ export class BatchReview {
     this.validate(w.projectId, batch.inputs);
     const p = this.project(w.projectId);
     if (
-      (!batch.manual && p.reviewLockId) ||
+      !reviewAllowed(p, batch) ||
       (await git(p.repositoryPath, ['rev-parse', 'refs/heads/' + p.defaultBranch])) !==
         batch.base ||
       (await git(w.path, ['symbolic-ref', '--short', 'HEAD'])) !== w.branch ||
@@ -330,7 +516,7 @@ export class BatchReview {
     )
       throw new DomainError('BATCH_CHANGED', '集成版本、分支或锁定状态已变化，请重新集成');
   }
-  async advance(actionId: string, w: Workspace) {
+  async advance(actionId: string, w: Workspace, summary?: string) {
     const batch = requireValue(this.tasks.action(actionId).reviewBatch),
       step = requireValue(batch.step);
     await this.guard(w, batch);
@@ -391,8 +577,18 @@ export class BatchReview {
           '--no-edit',
           '-m',
           conflict
-            ? 'Resolve integration of ' + label(step.ticketId)
-            : 'Reconcile integrated sources and generated files',
+            ? resultMessage(
+                step.ticketId,
+                '解决合并冲突 ' + this.tasks.ticket(step.ticketId).title,
+                summary ?? '',
+              )
+            : '集成调整 ' +
+              (summary
+                ?.split(/[。\n]/)[0]
+                ?.replace(/[\u0000-\u001f]/g, ' ')
+                .slice(0, 80) || '协调合并后的源码与生成产物') +
+              '\n\n' +
+              Object.keys(batch.inputs).map(label).join('、'),
         ],
         undefined,
         identity,
@@ -428,6 +624,25 @@ export class BatchReview {
     });
     w.baseCommit = commit;
   }
+  async recheck(actionId: string, w: Workspace, commands: string[]) {
+    const batch = requireValue(this.tasks.action(actionId).reviewBatch);
+    if (!batch.commit || batch.step || batch.recheck?.commit === batch.commit || !commands.length)
+      return false;
+    await this.guard(w, batch);
+    if ((await gitSnapshot(w.path)).status) return false;
+    this.db
+      .update(actions)
+      .set({
+        reviewBatch: {
+          ...batch,
+          recheck: { commit: batch.commit, commands: [...new Set(commands)] },
+        },
+        updatedAt: Date.now(),
+      })
+      .where(eq(actions.id, actionId))
+      .run();
+    return true;
+  }
   async repair(actionId: string, w: Workspace, failure: string) {
     const batch = requireValue(this.tasks.action(actionId).reviewBatch);
     if (batch.step || batch.resolution) return false;
@@ -452,8 +667,7 @@ export class BatchReview {
       batch = requireValue(a.reviewBatch),
       p = this.project(a.projectId);
     this.validate(p.id, batch.inputs);
-    if (p.reviewLockId && !batch.manual)
-      throw new DomainError('REVIEW_LOCKED', '当前验收版本已锁定');
+    if (!reviewAllowed(p, batch)) throw new DomainError('REVIEW_LOCKED', '当前验收版本已锁定');
     const path = resolve(this.root, 'workspaces', p.id, 'batch-' + actionId),
       branch = 'workbench/batch-' + actionId;
     const base = await addWorktree(p.repositoryPath, path, branch, 'refs/heads/' + p.defaultBranch);
@@ -471,6 +685,7 @@ export class BatchReview {
         if ((await git(path, ['rev-parse', 'HEAD'])) !== batch.resolution.commit)
           throw new DomainError('BATCH_CHANGED', '冲突解决提交已变化');
       }
+      batch.incremental = await this.incremental(a, base, path);
       const step = await this.mergeRemaining(path, batch);
       const commit = await git(path, ['rev-parse', 'HEAD']);
       const workspace = {
@@ -505,7 +720,7 @@ export class BatchReview {
     await this.guard(w, batch);
     if (batch.step || !batch.commit) throw new DomainError('BATCH_INCOMPLETE', '集成修复尚未完成');
     for (const rid of Object.values(batch.inputs)) {
-      if (!(await this.acceptance.mainline.ancestor(w.path, this.resultCommit(rid), batch.commit)))
+      if (!(await included(w.path, this.resultCommit(rid), batch.commit, batch.rebased?.[rid])))
         throw new DomainError('INCOMPLETE_BATCH', '尚未合入全部固定成果');
     }
     const snapshot = await gitSnapshot(w.path);
@@ -570,6 +785,8 @@ export class BatchReview {
     const p = this.project(projectId);
     if (p.currentDeploymentId !== deploymentId || p.acceptingBatchId)
       throw new DomainError('DEPLOYMENT_CHANGED', '生效版本已变化，请刷新');
+    if (!locked && this.pending(projectId)?.reviewBatch?.refreshOf === deploymentId)
+      throw new DomainError('BATCH_BUSY', '正在更新锁定批次，请先完成或取消集成');
     if (
       locked &&
       (this.pending(projectId) ||
@@ -651,7 +868,12 @@ export class BatchReview {
         const result = new Dependencies(this.db).result(resultId);
         const ref = 'refs/heads/workbench/accepted/' + ticketId + '/' + resultId;
         if (
-          !(await this.acceptance.mainline.ancestor(project.repositoryPath, result.commit, commit))
+          !(await included(
+            project.repositoryPath,
+            result.commit,
+            commit,
+            batch.rebased?.[resultId],
+          ))
         )
           throw new DomainError('INCOMPLETE_BATCH', '集成提交缺少 ' + label(ticketId));
         const existing = await git(project.repositoryPath, ['rev-parse', '--verify', ref]).catch(
