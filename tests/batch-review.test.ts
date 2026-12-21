@@ -188,7 +188,25 @@ it('rejects missing dependencies and stale main, reports conflicts without overw
     expect(await git(f.repositoryPath, ['rev-parse', 'HEAD'])).toBe(base);
     expect(fixedProject.reviewLockId).toBe(fixedProject.currentDeploymentId);
     await expect(service.retryResolved(p, conflict.id, resolved)).rejects.toThrow('解除验收锁定');
-    service.lock(p, fixedProject.currentDeploymentId!, false);
+    const locked = fixedProject.currentDeploymentId!;
+    const refresh = service.request(
+      p,
+      { [a.id]: a.currentResultId!, [b.id]: b.currentResultId! },
+      'MINIMAL',
+      false,
+      undefined,
+      '',
+      locked,
+    );
+    await until(() => f.w.tasks.action(refresh.id).status === 'FAILED', 15000);
+    const recovered = await service.retryResolved(p, refresh.id, resolved);
+    expect(f.w.tasks.action(recovered.id).reviewBatch?.refreshOf).toBe(locked);
+    await until(() => f.w.tasks.action(recovered.id).status === 'COMPLETED', 15000);
+    const replacement = f.w.projects.get(p).currentDeploymentId!;
+    expect(replacement).not.toBe(locked);
+    expect(f.w.projects.get(p).reviewLockId).toBe(replacement);
+    await expect(service.retryResolved(p, refresh.id, resolved)).rejects.toThrow('解除验收锁定');
+    service.lock(p, replacement, false);
     const retry = service.request(
       p,
       { [a.id]: a.currentResultId!, [child.id]: child.currentResultId! },
@@ -272,15 +290,18 @@ it('resolves consecutive conflicts in the private batch before one regeneration 
   }
 }, 45000);
 
-it.each([1, 2])(
-  'repairs %i generated assets across failed builds and revalidates each new commit',
-  async (count) => {
+it.each([1, 2, 'cache', 'noop'] as const)(
+  'revalidates after build repair (%s) and bounds attempts without Git changes',
+  async (mode) => {
+    const count = typeof mode === 'number' ? mode : 1;
     const phases: string[] = [];
     const f = await fixture(async (o) => {
       if (o.role !== 'DEVELOPER') return;
       if (o.prompt.includes('组合验证或构建失败')) {
         phases.push('repair');
         expect(o.prompt).toContain('gallery mismatch');
+        if (mode === 'noop') return;
+        if (mode === 'cache') return writeFile(join(o.cwd, 'gallery'), 'cached');
         const name =
           phases.filter((p) => p === 'repair').length === 1 ? 'gallery' : 'gallery-index';
         await writeFile(join(o.cwd, name), 'refreshed');
@@ -301,6 +322,10 @@ it.each([1, 2])(
               : ''),
         ),
       );
+      if (mode === 'cache') {
+        await writeFile(join(f.repositoryPath, '.gitignore'), '\ngallery\n', { flag: 'a' });
+        await git(f.repositoryPath, ['add', '.gitignore']);
+      }
       await git(f.repositoryPath, ['commit', '-am', 'Require gallery']);
       f.store.db.update(projects).set({ deploymentMode: 'AUTO' }).run();
       for (const title of ['one', 'two'])
@@ -316,11 +341,31 @@ it.each([1, 2])(
           .all()
           .find((a) => a.reviewBatch);
       await until(() => ['FAILED', 'COMPLETED'].includes(latest()?.status ?? ''), 30000);
-      expect(f.w.snapshot(p).jobs.find((j) => j.targetId === latest()?.id)?.error).toBeFalsy();
+      const error = f.w.snapshot(p).jobs.find((j) => j.targetId === latest()?.id)?.error;
+      if (mode === 'noop') {
+        expect(error).toContain('没有可用的修复');
+        expect(phases).toEqual(['check', 'repair', 'check', 'repair']);
+        expect(
+          f.store.db
+            .select()
+            .from(deployments)
+            .all()
+            .map((d) => d.status),
+        ).toEqual(['FAILED', 'FAILED']);
+        return;
+      }
+      expect(error).toBeFalsy();
       expect(phases).toEqual(['check', ...Array(count).fill(['repair', 'check']).flat()]);
       const attempts = f.store.db.select().from(deployments).all();
       expect(attempts.map((d) => d.status)).toEqual([...Array(count).fill('FAILED'), 'READY']);
       expect(attempts[1]?.resultId).not.toBe(attempts[0]?.resultId);
+      if (mode === 'cache') {
+        expect(latest()?.reviewBatch?.retriedWithoutChanges).toBe(true);
+        const results = f.store.db.select().from(ticketResults).all();
+        const commits = attempts.map((d) => results.find((r) => r.id === d.resultId)!.commit);
+        expect(commits[1]).toBe(commits[0]);
+        return;
+      }
       expect(
         await git(f.repositoryPath, ['show', latest()!.reviewBatch!.commit + ':gallery']),
       ).toBe('refreshed');

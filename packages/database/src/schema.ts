@@ -169,6 +169,7 @@ export const actions = sqliteTable('actions', {
       | { kind: 'REPAIR'; failure: string };
     rebased?: Record<string, { source: string; commit: string; onto: string; base: string }>;
     repaired?: boolean;
+    retriedWithoutChanges?: boolean;
     refreshOf?: string;
     incremental?: { actionId: string; commit: string; changed: string[]; reuseChecks: boolean };
     recheck?: { commit: string; commands: string[] };
