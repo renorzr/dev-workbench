@@ -60,10 +60,48 @@ test('shows state-specific queue times, previews Diff without a checkbox, and ca
     const records = await (await page.request.get(`/api/projects/${project.id}/queue`)).json();
     const pausedRecord = records.find((j: { id: string }) => j.id === pausedJob.id);
     const blockedAt = 1700000000000;
-    // A stopped blocked task can coexist with the live writer; only its rendering is synthetic.
+    // Render both sides of the heavy-resource queue alongside the blocked task.
     await page.route(`**/api/projects/${project.id}/snapshot`, async (route) => {
       const response = await route.fetch(),
         snapshot = await response.json();
+      snapshot.jobs.find((j: { targetId: string }) => j.targetId === running.id).container = {
+        name: 'wb-test',
+        state: '等待重型资源',
+        reason: '全量构建',
+        waitingSince: Date.now() - 965000,
+        queuePosition: 1,
+        priorityWait: true,
+        cpu: 1.5,
+        cpuPercent: 12,
+        currentMiB: 230,
+        peakMiB: 450,
+        memoryMiB: 2048,
+        oomKills: 1,
+      };
+      snapshot.jobs.push({
+        ...pausedRecord,
+        id: 'owner-row',
+        targetId: 'owner-target',
+        status: 'RUNNING',
+        container: {
+          name: 'wb-owner',
+          state: '重型',
+          reason: '浏览器实飞',
+          grantedAt: Date.now() - 970000,
+          sliceEndsAt: Date.now() - 370000,
+          waitingCount: 1,
+          cpu: 3,
+          cpuPercent: 260,
+          peakMiB: 2480,
+          memoryMiB: 7168,
+        },
+      });
+      snapshot.actions.push({
+        ...paused,
+        id: 'owner-target',
+        description: 'Queue owner',
+        status: 'RUNNING',
+      });
       snapshot.jobs.push({
         ...pausedRecord,
         id: 'blocked-history-row',
@@ -84,6 +122,15 @@ test('shows state-specific queue times, previews Diff without a checkbox, and ca
       page
         .locator('.queue-card')
         .filter({ has: page.locator('.queue-title strong', { hasText: title }) });
+    await expect(card('Queue running')).toContainText('等待重型资源 · 已等待');
+    await expect(card('Queue running')).toContainText('排队第 1 位');
+    await expect(card('Queue running')).toContainText('优先分配');
+    await expect(card('Queue owner')).toContainText('已占用 16 分');
+    await expect(card('Queue owner')).toContainText('1 个任务等待');
+    await expect(card('Queue owner')).toContainText('本轮已到期，等待安全让渡');
+    await expect(card('Queue running')).toContainText('全量构建');
+    await expect(card('Queue running')).toContainText('普通配额仍可用');
+    await expect(card('Queue running')).toContainText('内存 230 MiB / 2 GiB');
     const check = async (title: string, label: string, value: number) => {
       await expect(card(title).locator('.queue-job-time')).toContainText(label);
       await expect(card(title).locator('.queue-job-time time')).toHaveAttribute(

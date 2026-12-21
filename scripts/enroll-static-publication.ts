@@ -16,6 +16,7 @@ const { values } = parseArgs({
     target: { type: 'string', default: 'public' },
     service: { type: 'string' },
     port: { type: 'string' },
+    'full-inventory-config-hash': { type: 'string' },
   },
 });
 const port = Number(values.port);
@@ -28,7 +29,7 @@ if (
   port > 65535
 )
   throw Error(
-    'Usage: enroll-static-publication --project <id> --target <relative-directory> --service <user-static.service> --port <port>',
+    'Usage: enroll-static-publication --project <id> --target <relative-directory> --service <user-static.service> --port <port> [--full-inventory-config-hash <sha256>]',
   );
 const active = await run('systemctl', [
   '--user',
@@ -131,7 +132,11 @@ const quote = (s: string) =>
   '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%') + '"';
 let touched = false;
 try {
-  const registration = await publications.register(project.id, values.target!);
+  const registration = await publications.register(
+    project.id,
+    values.target!,
+    values['full-inventory-config-hash'],
+  );
   await mkdir(dirname(override), { recursive: true });
   await writeFile(
     override,

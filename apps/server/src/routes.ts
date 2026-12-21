@@ -5,7 +5,13 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 import * as t from '@workbench/database';
-import { messageInput, runtimeConfigInput, preparationInput, testScopes } from '@workbench/shared';
+import {
+  developerSettings,
+  messageInput,
+  runtimeConfigInput,
+  preparationInput,
+  testScopes,
+} from '@workbench/shared';
 import { id, stamp, emit, DomainError, requireValue } from '@workbench/core';
 import {
   gitSnapshot,
@@ -111,6 +117,16 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
   );
   app.post('/api/projects', async (request) => w.projects.create(request.body));
   app.get('/api/projects/:id', async (request) => w.projects.get(param(request, 'id')));
+  app.get('/api/projects/:id/runs', async (request) => {
+    const project = w.projects.get(param(request, 'id'));
+    const { offset, size } = z
+      .object({
+        offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+        size: z.coerce.number().int().min(1).max(50).default(10),
+      })
+      .parse(request.query);
+    return w.projectRuns(project.id, true, offset, size);
+  });
   app.get('/api/projects/:id/snapshot', async (request) => w.snapshot(param(request, 'id'), true));
   app.patch('/api/projects/:id', async (request) => {
     const project = w.projects.get(param(request, 'id'));
@@ -119,6 +135,9 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
         name: z.string().trim().min(1).max(100).optional(),
         description: z.string().max(4000).optional(),
         status: z.enum(['ACTIVE', 'PAUSED', 'ARCHIVED']).optional(),
+        developerMode: developerSettings.shape.developerMode.removeDefault().optional(),
+        developerImage: developerSettings.shape.developerImage.removeDefault().optional(),
+        parallelTickets: developerSettings.shape.parallelTickets.removeDefault().optional(),
         reviewBatchSize: z.number().int().min(0).max(100).optional(),
         deploymentMode: z.enum(['AUTO', 'NONE']).optional(),
         deploymentConfigPath: z.string().min(1).optional(),
@@ -133,6 +152,26 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
         w.cleanup.busy(project.id))
     )
       throw new DomainError('PROJECT_BUSY', '请先中断当前任务');
+    const environmentChanged = developerSettings
+      .keyof()
+      .options.some((key) => input[key] !== undefined && input[key] !== project[key]);
+    const deploymentChanged =
+      project.developerMode === 'DOCKER' &&
+      ((input.reviewBatchSize !== undefined && input.reviewBatchSize !== project.reviewBatchSize) ||
+        (input.deploymentMode !== undefined && input.deploymentMode !== project.deploymentMode));
+    // Cleanup reserves the scheduler, but never uses the developer environment.
+    // Only change the environment between writers: stopJob reads the active mode.
+    if (environmentChanged || deploymentChanged) {
+      if (db.select().from(t.projectClaims).where(eq(t.projectClaims.projectId, project.id)).get())
+        throw new DomainError(
+          'PROJECT_BUSY',
+          '请在执行队列中暂停写入任务，或等任务完成后再修改设置',
+        );
+      if (w.acceptances.registering(project.id))
+        throw new DomainError('PROJECT_BUSY', '项目正在验收或合入，请完成后再修改设置');
+      if (deploymentChanged && w.cleanup.busy(project.id))
+        throw new DomainError('PROJECT_BUSY', '正在回收资源，请稍后修改部署设置');
+    }
     if (w.cleanup.busy(project.id) && input.autoCleanupEnabled !== undefined)
       throw new DomainError('PROJECT_BUSY', '正在回收资源，请稍后修改保留策略');
     db.transaction((tx) => {
@@ -927,12 +966,12 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
       if (project.status === 'ARCHIVED')
         throw new DomainError('PROJECT_ARCHIVED', '归档项目请先恢复');
       if (operation === 'stop' || operation === 'restart') {
-        const claim = db
+        const claims = db
           .select()
           .from(t.projectClaims)
           .where(eq(t.projectClaims.projectId, project.id))
-          .get();
-        if (claim && !w.tasks.job(claim.jobId).interruptible)
+          .all();
+        if (claims.some((claim) => !w.tasks.job(claim.jobId).interruptible))
           throw new DomainError(
             'NOT_INTERRUPTIBLE',
             '当前任务声明不可安全中断，请等待完成后停止 Runtime',
@@ -943,6 +982,7 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
           .set({ status: 'PAUSED', updatedAt: Date.now() })
           .where(eq(t.projects.id, project.id))
           .run();
+        if (project.developerMode === 'DOCKER') await w.scheduler.pauseDevelopers(project.id);
         await w.runtimes.stop(project.id);
       }
       if (operation === 'start' || operation === 'restart') {

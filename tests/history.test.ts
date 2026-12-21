@@ -75,6 +75,31 @@ it('periodic snapshots omit large Git recovery payloads while full Run and datab
       store.db.select().from(runs).where(eq(runs.id, 'compact-r')).get()?.resumeContext,
     ).toEqual(resumeContext);
     expect(w.snapshot('compact-p').runs[0].resumeContext).toEqual(resumeContext);
+    // The project snapshot stays bounded. Older pages use the same compact fields and tie-breaker.
+    const createdAt = Date.now() + 1000;
+    for (let i = 0; i < 100; i++) {
+      store.db
+        .insert(runs)
+        .values({
+          id: 'new-' + String(i).padStart(3, '0'),
+          projectId: 'compact-p',
+          role: 'MONITOR',
+          status: 'COMPLETED',
+          startedAt: createdAt,
+          ...stamp(),
+          createdAt,
+        })
+        .run();
+    }
+    const recent = (await app.inject('/api/projects/compact-p/snapshot')).json();
+    expect(recent.runCount).toBe(101);
+    expect(recent.runs).toHaveLength(100);
+    expect(recent.runs.at(-1).id).toBe('new-000');
+    const path = '/api/projects/compact-p/runs';
+    const older = (await app.inject(path + '?offset=99&size=2')).json();
+    expect(older).toEqual([recent.runs.at(-1), response.json().runs[0]]);
+    expect((await app.inject(path + '?offset=-1')).statusCode).toBe(400);
+    expect((await app.inject(path + '?size=51')).statusCode).toBe(400);
     expect((await app.inject('/api/runs/missing')).statusCode).toBe(404);
   } finally {
     await app.close();

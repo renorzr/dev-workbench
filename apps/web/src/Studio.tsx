@@ -1,3 +1,4 @@
+import { Paged } from './Pagination';
 import { useState, useEffect, useCallback } from 'react';
 import {
   ArrowLeft,
@@ -323,11 +324,19 @@ export default function Studio({
       )}
       {inbox && (
         <>
-          <div className="studio-grid">
-            {list.filter(active).map((s) => (
-              <Card key={s.id} s={s} open={() => open('collaboration/' + s.id)} />
-            ))}
-          </div>
+          <Paged
+            label="待处理协作"
+            scope={JSON.stringify([filter, tool?.id])}
+            items={list.filter(active)}
+          >
+            {(rows) => (
+              <div className="studio-grid">
+                {rows.map((s) => (
+                  <Card key={s.id} s={s} open={() => open('collaboration/' + s.id)} />
+                ))}
+              </div>
+            )}
+          </Paged>
           {!list.some(active) && (
             <div className="studio-empty">
               <CheckCircle2 />
@@ -353,35 +362,41 @@ export default function Studio({
           {data.warnings.map((w) => (
             <p key={w}>{w}</p>
           ))}
-          <div className="studio-grid">
-            {data.tools
-              .filter((t) => match(t.name + t.description + t.id))
-              .map((t) => (
-                <button
-                  className={'studio-card ' + (tool?.id === t.id ? 'chosen' : '')}
-                  key={t.id}
-                  onClick={() => {
-                    pick(t);
-                    select('');
-                    show(false);
-                    search('');
-                  }}
-                >
-                  <div className="studio-row">
-                    {t.kind === 'audio' ? <AudioLines /> : <SlidersHorizontal />}
-                    <small>
-                      {t.origin === 'builtin' ? '内置' : '项目'} · v{t.version}
-                    </small>
-                  </div>
-                  <h3>{t.name}</h3>
-                  <p>{t.description}</p>
-                  <div className="studio-row">
-                    <small>{data.sessions.filter((s) => s.tool.id === t.id).length} 次使用</small>
-                    <b>打开工具 ↗</b>
-                  </div>
-                </button>
-              ))}
-          </div>
+          <Paged
+            label="项目工具"
+            scope={JSON.stringify([filter, tool?.id])}
+            items={data.tools.filter((t) => match(t.name + t.description + t.id))}
+          >
+            {(rows) => (
+              <div className="studio-grid">
+                {rows.map((t) => (
+                  <button
+                    className={'studio-card ' + (tool?.id === t.id ? 'chosen' : '')}
+                    key={t.id}
+                    onClick={() => {
+                      pick(t);
+                      select('');
+                      show(false);
+                      search('');
+                    }}
+                  >
+                    <div className="studio-row">
+                      {t.kind === 'audio' ? <AudioLines /> : <SlidersHorizontal />}
+                      <small>
+                        {t.origin === 'builtin' ? '内置' : '项目'} · v{t.version}
+                      </small>
+                    </div>
+                    <h3>{t.name}</h3>
+                    <p>{t.description}</p>
+                    <div className="studio-row">
+                      <small>{data.sessions.filter((s) => s.tool.id === t.id).length} 次使用</small>
+                      <b>打开工具 ↗</b>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </Paged>
           {tool && (
             <div className="studio-editor">
               <h3>{tool.name} · 新建工作集</h3>
@@ -461,25 +476,35 @@ export default function Studio({
           )
         ) : (
           <>
-            <div className="studio-grid">
-              {data.assets
-                .filter((a) => match(a.name + a.kind + a.id + a.source?.path))
-                .map((a) => (
-                  <button className="studio-card" key={a.id} onClick={() => open('assets/' + a.id)}>
-                    <div className="studio-row">
-                      <Database size={18} />
+            <Paged
+              label="资产"
+              scope={JSON.stringify([filter, tool?.id])}
+              items={data.assets.filter((a) => match(a.name + a.kind + a.id + a.source?.path))}
+            >
+              {(rows) => (
+                <div className="studio-grid">
+                  {rows.map((a) => (
+                    <button
+                      className="studio-card"
+                      key={a.id}
+                      onClick={() => open('assets/' + a.id)}
+                    >
+                      <div className="studio-row">
+                        <Database size={18} />
+                        <small>
+                          {a.kind} · v{a.version}
+                        </small>
+                      </div>
+                      <h3>{a.name}</h3>
                       <small>
-                        {a.kind} · v{a.version}
+                        AS-{a.id.slice(0, 8).toUpperCase()} ·{' '}
+                        {data.links.filter((l) => l.assetId === a.id).length} 个 Ticket 引用
                       </small>
-                    </div>
-                    <h3>{a.name}</h3>
-                    <small>
-                      AS-{a.id.slice(0, 8).toUpperCase()} ·{' '}
-                      {data.links.filter((l) => l.assetId === a.id).length} 个 Ticket 引用
-                    </small>
-                  </button>
-                ))}
-            </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </Paged>
             {!data.assets.length && (
               <div className="studio-empty">
                 <FolderOpen />
@@ -491,13 +516,19 @@ export default function Studio({
       {view !== 'assets' && (
         <>
           <h3>使用记录</h3>
-          <div className="studio-grid">
-            {list
-              .filter((s) => !inbox || !active(s))
-              .map((s) => (
-                <Card key={s.id} s={s} open={() => open('collaboration/' + s.id)} />
-              ))}
-          </div>
+          <Paged
+            label="使用记录"
+            scope={JSON.stringify([filter, tool?.id])}
+            items={list.filter((s) => !inbox || !active(s))}
+          >
+            {(rows) => (
+              <div className="studio-grid">
+                {rows.map((s) => (
+                  <Card key={s.id} s={s} open={() => open('collaboration/' + s.id)} />
+                ))}
+              </div>
+            )}
+          </Paged>
         </>
       )}
     </section>

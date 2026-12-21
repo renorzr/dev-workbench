@@ -1,3 +1,4 @@
+import { usePagedRows } from './Pagination';
 import { phases, duration } from './deployment-time';
 import { openReview } from './BatchPanel';
 import { TicketNumber } from './TicketNumber';
@@ -132,6 +133,7 @@ export function DeploymentPanel({
     };
   }, [ticket.id, ticket.currentResultId, project.id]);
   const ticketRecords = records.filter((d) => d.ticketId === ticket.id && !d.batchActionId);
+  const pager = usePagedRows(ticketRecords, '部署记录', ticket.id);
   const batch = deploymentReview?.batch;
   const included = batch?.inputs[ticket.id] === ticket.currentResultId && !!ticket.currentResultId;
   const candidate = deploymentReview?.candidates.find((t) => t.ticketId === ticket.id);
@@ -284,44 +286,47 @@ export function DeploymentPanel({
       {ticketRecords.length > 0 && (
         <details>
           <summary>部署记录 · {ticketRecords.length}</summary>
-          {ticketRecords.map((d) => (
-            <div className="deployment-record" key={d.id}>
-              <strong>
-                {d.id.slice(0, 8).toUpperCase()} ·{' '}
-                {d.status === 'READY'
-                  ? d.verifyEnabled === false
-                    ? '已发布'
-                    : '验证通过'
-                  : d.status === 'FAILED'
-                    ? '部署失败'
-                    : d.status === 'BLOCKED'
-                      ? '需核验'
-                      : (phases[d.phase] ?? d.status)}
-              </strong>
-              {d.artifactStatus === 'ACTIVE' &&
-                (workspaceActive ||
-                  (d.executionContract?.artifactExecution ?? d.config?.artifactExecution) ===
-                    true) &&
-                d.status === 'READY' &&
-                d.ticketId === ticket.id &&
-                d.id !== project.currentDeploymentId && (
-                  <button
-                    className="button"
-                    disabled={requesting || running}
-                    onClick={() => void restore(d.id)}
-                  >
-                    部署此历史产物
-                  </button>
-                )}
-              <p className="muted">
-                {formatDateTime(d.createdAt)} · 源码 {d.sourceHash?.slice(0, 10) ?? '未记录'} · 配置{' '}
-                {d.configHash?.slice(0, 10) ?? '未记录'}
-              </p>
-              {d.status !== 'RUNNING' && <DeploymentTiming record={d} />}
-              {d.error && <p className="inline-error">{d.error}</p>}
-              <p className="muted">执行日志 · Run {d.runId.slice(0, 8).toUpperCase()}。</p>
-            </div>
-          ))}
+          <div ref={pager.start}>
+            {pager.rows.map((d) => (
+              <div className="deployment-record" key={d.id}>
+                <strong>
+                  {d.id.slice(0, 8).toUpperCase()} ·{' '}
+                  {d.status === 'READY'
+                    ? d.verifyEnabled === false
+                      ? '已发布'
+                      : '验证通过'
+                    : d.status === 'FAILED'
+                      ? '部署失败'
+                      : d.status === 'BLOCKED'
+                        ? '需核验'
+                        : (phases[d.phase] ?? d.status)}
+                </strong>
+                {d.artifactStatus === 'ACTIVE' &&
+                  (workspaceActive ||
+                    (d.executionContract?.artifactExecution ?? d.config?.artifactExecution) ===
+                      true) &&
+                  d.status === 'READY' &&
+                  d.ticketId === ticket.id &&
+                  d.id !== project.currentDeploymentId && (
+                    <button
+                      className="button"
+                      disabled={requesting || running}
+                      onClick={() => void restore(d.id)}
+                    >
+                      部署此历史产物
+                    </button>
+                  )}
+                <p className="muted">
+                  {formatDateTime(d.createdAt)} · 源码 {d.sourceHash?.slice(0, 10) ?? '未记录'} ·
+                  配置 {d.configHash?.slice(0, 10) ?? '未记录'}
+                </p>
+                {d.status !== 'RUNNING' && <DeploymentTiming record={d} />}
+                {d.error && <p className="inline-error">{d.error}</p>}
+                <p className="muted">执行日志 · Run {d.runId.slice(0, 8).toUpperCase()}。</p>
+              </div>
+            ))}
+          </div>
+          {pager.controls}
         </details>
       )}
     </section>

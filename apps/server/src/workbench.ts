@@ -38,7 +38,9 @@ export class Workbench {
   ) {
     this.projects = new Projects(db);
     this.tasks = new Tasks(db);
-    this.runtimes = new Runtimes(db, root, factory);
+    this.runtimes = new Runtimes(db, root, factory, (jobId) =>
+      broadcast({ type: 'job.resources', jobId }),
+    );
     this.attachments = new Attachments(root);
     this.agents = new Agents(db, this.projects, this.tasks, this.runtimes, this.attachments);
     this.deployments = new Deployments(db, root);
@@ -171,9 +173,33 @@ export class Workbench {
       this.dispatching = false;
     }
   }
-  snapshot(projectId: string, compactRuns = false) {
+  projectRuns(projectId: string, compactRuns: boolean, offset: number, size: number) {
     const db = this.db;
     const runColumns = getTableColumns(tables.runs);
+    return db
+      .select(
+        compactRuns
+          ? {
+              ...runColumns,
+              report: sql`json_remove(${tables.runs.report}, '$.git')`.mapWith(tables.runs.report),
+              resumeContext:
+                sql`json_remove(${tables.runs.resumeContext}, '$.snapshot', '$.startSnapshot', '$.confirmedSnapshot')`.mapWith(
+                  tables.runs.resumeContext,
+                ),
+            }
+          : runColumns,
+      )
+      .from(tables.runs)
+      .where(eq(tables.runs.projectId, projectId))
+      .orderBy(desc(tables.runs.createdAt), desc(tables.runs.id))
+      .limit(size)
+      .offset(offset)
+      .all()
+      .map((run) => ({ ...run, snapshotDetailsOmitted: compactRuns }));
+  }
+  snapshot(projectId: string, compactRuns = false) {
+    const db = this.db;
+
     const deployments = this.deployments.jobDeployments(projectId);
     return {
       project: this.projects.get(projectId),
@@ -217,33 +243,20 @@ export class Workbench {
         .orderBy(desc(tables.actions.createdAt))
         .all(),
       jobs: queueJobs(db, projectId).map((job) => {
+        const container = this.runtimes.docker.resources.info(job.id);
+        if (container) return { ...job, container };
         const deployment = deployments.get(job.id);
         // Do not show an earlier attempt while a resumed job is validating again.
         if (!deployment || (deployment.createdAt < job.queuedAt && deployment.status !== 'RUNNING'))
           return job;
         return { ...job, deployment };
       }),
-      runs: db
-        .select(
-          compactRuns
-            ? {
-                ...runColumns,
-                report: sql`json_remove(${tables.runs.report}, '$.git')`.mapWith(
-                  tables.runs.report,
-                ),
-                resumeContext:
-                  sql`json_remove(${tables.runs.resumeContext}, '$.snapshot', '$.startSnapshot', '$.confirmedSnapshot')`.mapWith(
-                    tables.runs.resumeContext,
-                  ),
-              }
-            : runColumns,
-        )
+      runs: this.projectRuns(projectId, compactRuns, 0, 100),
+      runCount: db
+        .select({ n: sql<number>`count(*)` })
         .from(tables.runs)
         .where(eq(tables.runs.projectId, projectId))
-        .orderBy(desc(tables.runs.createdAt))
-        .limit(100)
-        .all()
-        .map((run) => ({ ...run, snapshotDetailsOmitted: compactRuns })),
+        .get()!.n,
       workspaces: db
         .select()
         .from(tables.workspaces)

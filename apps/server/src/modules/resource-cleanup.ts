@@ -1,3 +1,4 @@
+import { privateGitRoot } from './docker-git.js';
 import { acceptedReplay } from './git-history.js';
 import { StaticPublications } from './static-publications.js';
 import { and, desc, eq, inArray } from 'drizzle-orm';
@@ -540,6 +541,16 @@ export class ResourceCleanup {
       // untracked files in a historical workspace.
       await this.merged(project, workspace.ticketId!);
       await assertOwnedDirectory(workspace.path, resolve(this.root, 'workspaces', project.id));
+      const privateRepo = privateGitRoot(this.root, workspace.path);
+      const hasRepo = await lstat(privateRepo).then(
+        () => true,
+        (error) => {
+          if (error.code === 'ENOENT') return false;
+          throw error;
+        },
+      );
+      if (hasRepo)
+        await assertOwnedDirectory(privateRepo, resolve(this.root, 'runtimes', 'docker', 'git'));
       const before = await gitSnapshot(workspace.path);
       const checked = await this.assertWorkspace(project, workspace);
       if (!sameSnapshot(before, await gitSnapshot(workspace.path)))
@@ -567,6 +578,7 @@ export class ResourceCleanup {
       // already saved in the immutable accepted result. One --force permits this;
       // locked worktrees are still protected by Git and all branch refs remain.
       await git(project.repositoryPath, ['worktree', 'remove', '--force', workspace.path]);
+      if (hasRepo) await rm(privateRepo, { recursive: true, force: true });
       this.db.transaction((tx) => {
         tx.update(workspaces)
           .set({

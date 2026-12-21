@@ -196,3 +196,40 @@ it('raises medium only on supported active models, including resumed threads', a
     await runtime.stop();
   }
 });
+
+it('drains runaway output without dispatching the backlog before the interrupt acknowledgement', async () => {
+  const { TurnStream } = await import('../apps/server/src/modules/turn-stream.js');
+  const runtime = new CodexRuntime({
+    cwd: process.cwd(),
+    binary: process.execPath,
+    args: [resolve('tests/fixtures/codex.mjs')],
+  });
+  let thread = '',
+    turn = '',
+    seen = 0;
+  const writes = vi.fn();
+  const stream = new TurnStream(true, writes, () => {
+    void runtime.interrupt(thread, turn);
+  });
+  try {
+    const result = await runtime.run({
+      ...options('WAIT_FLOOD'),
+      onThread: (id) => (thread = id),
+      onTurn: (id) => (turn = id),
+      onEvent: (event) => {
+        seen++;
+        stream.push(event);
+      },
+      discardOutput: () => !!stream.reason,
+    });
+    expect(result.status).toBe('interrupted');
+    expect(stream.finish()).toContain('空白');
+    expect(seen).toBeLessThan(60);
+    expect(writes).toHaveBeenCalledTimes(1);
+    const next = await runtime.run(options('healthy'));
+    expect(next.status).toBe('completed');
+  } finally {
+    stream.finish();
+    await runtime.stop();
+  }
+});

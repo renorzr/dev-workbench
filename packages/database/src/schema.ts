@@ -26,6 +26,9 @@ export const projects = sqliteTable('projects', {
   deploymentMode: text('deployment_mode').notNull().default('AUTO'),
   deploymentConfigPath: text('deployment_config_path').notNull().default('.workbench/deploy.json'),
   currentDeploymentId: text('current_deployment_id'),
+  developerMode: text('developer_mode').$type<'NATIVE' | 'DOCKER'>().notNull().default('NATIVE'),
+  developerImage: text('developer_image').notNull().default('dev-workbench/developer:1'),
+  parallelTickets: integer('parallel_tickets').notNull().default(3),
   reviewBatchSize: integer('review_batch_size').notNull().default(3),
   reviewLockId: text('review_lock_id'),
   acceptingBatchId: text('accepting_batch_id'),
@@ -259,10 +262,9 @@ export const locks = sqliteTable('workspace_locks', {
   status: text('status').notNull().default('ACTIVE'),
 });
 export const projectClaims = sqliteTable('project_write_claims', {
-  projectId: projectId().primaryKey(),
+  projectId: projectId(),
   jobId: text('job_id')
-    .notNull()
-    .unique()
+    .primaryKey()
     .references(() => jobs.id),
   runId: text('run_id')
     .notNull()
@@ -315,7 +317,11 @@ export const deployments = sqliteTable('deployments', {
   executionContract: text('execution_contract', { mode: 'json' }).$type<{
     artifactExecution: boolean;
     artifactManifestPaths?: string[];
-    staticPublication?: { repositoryPath: string; targetRelativePath: string };
+    staticPublication?: {
+      repositoryPath: string;
+      targetRelativePath: string;
+      fullInventoryConfigHash?: string;
+    };
     publishedResources?: {
       directoryRoots: string[];
       dockerRepositories: string[];

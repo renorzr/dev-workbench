@@ -90,6 +90,10 @@ export class Attachments {
       await rm(folder, { recursive: true, force: true });
       throw error;
     }
+    return this.link(value);
+  }
+  link(value: z.infer<typeof storedAttachment>) {
+    const { projectId, name } = value;
     const url = `/api/projects/${projectId}/attachments/${value.id}/${encodeURIComponent(name).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29'))}`;
     const label = name.replace(/[\\[\]]/g, '_');
     return {

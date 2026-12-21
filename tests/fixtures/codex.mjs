@@ -53,6 +53,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       text.includes('WAIT') ? 20000 : 30,
     );
     turns.set(threadId, { timer, turnId });
+    if (text === 'WAIT_FLOOD') {
+      for (let i = 0; i < 12000; i++)
+        send({
+          method: 'item/agentMessage/delta',
+          params: { threadId, turnId, itemId: 'report', delta: '                    \n\n' },
+        });
+    }
     return;
   }
   if (m.method === 'turn/interrupt') {

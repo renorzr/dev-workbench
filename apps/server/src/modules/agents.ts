@@ -1,8 +1,12 @@
+import { estimateTool, estimateVerification, costInstructions } from './verification-cost.js';
+import { TurnStream } from './turn-stream.js';
+import { chatImages, imageInput, imageTool, imageInstructions } from './chat-images.js';
+import { releaseDraft, releasePolicy } from './release-routing.js';
 import { Studio } from './studio.js';
 import { studioCall, assetTools, collaborationTools } from './studio-agent.js';
 import { rm } from 'node:fs/promises';
 import { Attachments, exportAttachmentInput, exportAttachmentTool } from './attachments.js';
-import { eq, and, desc, sql } from 'drizzle-orm';
+import { eq, and, desc, sql, inArray, ne } from 'drizzle-orm';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -29,6 +33,7 @@ import {
   actionInput,
   planContentSchema,
   type Role,
+  type TestScope,
   type PendingQuestion,
 } from '@workbench/shared';
 import { id, stamp, emit, DomainError, requireValue } from '@workbench/core';
@@ -37,6 +42,7 @@ import { Projects } from './projects.js';
 import { isInvestigation } from './diagnosis.js';
 import { verificationInstructions } from './execution-policy.js';
 import { Tasks } from './tasks.js';
+import { resourceInstructions, resourceTool } from './docker-resources.js';
 import { Runtimes } from './runtimes.js';
 import { Dependencies } from './dependencies.js';
 import { recordTicketAnswer, ticketAnswerContext } from './answers.js';
@@ -107,7 +113,9 @@ export class Agents {
     sourceMessageId?: string;
     replyMessageId?: string;
     outputSchema?: unknown;
+    verificationScope?: TestScope;
     reviewOnly?: boolean;
+    reportOnly?: boolean;
     preferHigh?: boolean;
     persistent?: boolean;
     threadId?: string;
@@ -131,7 +139,9 @@ export class Agents {
     sourceMessageId?: string;
     replyMessageId?: string;
     outputSchema?: unknown;
+    verificationScope?: TestScope;
     reviewOnly?: boolean;
+    reportOnly?: boolean;
     preferHigh?: boolean;
     persistent?: boolean;
     threadId?: string;
@@ -183,11 +193,29 @@ export class Agents {
         : null;
     let output = '';
     let exportDirectory: string | undefined;
-    const attached = new Map<string, string>();
+    const attached = new Map<string, string[]>();
+    let attachmentCount = 0;
+    const jobId = input.runId
+      ? this.db.select({ id: runs.jobId }).from(runs).where(eq(runs.id, input.runId)).get()?.id
+      : null;
+    const dockerJob =
+      input.role === 'DEVELOPER' && input.ticketId && this.runtimes.isDocker(input.projectId, jobId)
+        ? jobId
+        : null;
+    const pool = this.runtimes.docker;
+    const scope =
+      input.role === 'DEVELOPER' &&
+      !input.reviewOnly &&
+      !input.reportOnly &&
+      input.verificationScope !== 'NONE'
+        ? input.verificationScope
+        : undefined;
     const tools = [
+      ...(scope ? [estimateTool] : []),
+      ...(dockerJob && !input.reviewOnly ? [resourceTool] : []),
       ...(input.tools ?? (input.role === 'DEVELOPER' ? [questionTool] : [])),
       ...(input.reviewOnly ? [] : [exportAttachmentTool]),
-      ...(!input.reviewOnly && input.role === 'ASSISTANT' ? assetTools : []),
+      ...(!input.reviewOnly && input.role === 'ASSISTANT' ? [...assetTools, imageTool] : []),
     ];
     const toolsetHash = createHash('sha256').update(JSON.stringify(tools)).digest('hex');
     const previousToolset = previous?.runId
@@ -196,7 +224,7 @@ export class Agents {
       : null;
     this.status(input.projectId, input.role, 'RUNNING');
     try {
-      const runtime = await this.runtimes.start(input.projectId);
+      let runtime = await this.runtimes.start(input.projectId);
       const running = this.db.select().from(runs).where(eq(runs.id, runId)).get();
       const identity = this.runtimes.config(input.projectId);
       this.db
@@ -208,7 +236,7 @@ export class Agents {
             runtimePid: identity.pid,
             runtimeProcessStart: identity.processStart,
             toolsetHash,
-            ...(input.reviewOnly ? { independentReview: true } : {}),
+            ...(input.reviewOnly && !input.reportOnly ? { independentReview: true } : {}),
           },
         })
         .where(eq(runs.id, runId))
@@ -271,81 +299,72 @@ export class Agents {
         : exportDirectory
           ? `\n需要随回复返回附件时，写入 ${exportDirectory}，用 workbench_attach_file 发布后引用链接。引用输入素材时保留其附件链接。`
           : '\n可用 workbench_attach_file 的 text 参数返回文本附件。引用输入素材时保留其附件 Markdown 链接。';
-      const result = await runtime.run({
-        cwd: input.cwd,
-        prompt: input.prompt + '\n' + verificationInstructions + materialContext + exportContext,
-        localImages,
-        role: input.role,
-        writableRoots: exportDirectory
-          ? [...(writableRoots ?? []), exportDirectory]
-          : writableRoots,
-        networkAccess: input.role === 'DEVELOPER' || input.role === 'ASSISTANT',
-        threadId:
-          input.threadId ?? (previousToolset === toolsetHash ? previous?.threadId : undefined),
-        model: config.model,
-        effort: config.reasoningEffort,
-        preferHigh: input.preferHigh,
-        onEffort: (effort) => {
+      if (dockerJob) {
+        const workspace = requireValue(
           this.db
-            .update(runs)
-            .set({
-              resumeContext: sql`json_set(coalesce(${runs.resumeContext}, '{}'), '$.reasoningEffort', ${effort})`,
-            })
-            .where(eq(runs.id, runId))
-            .run();
-        },
-        sandbox:
-          input.reviewOnly || input.role !== 'DEVELOPER'
-            ? 'read-only'
-            : isolatedDeveloper && config.sandboxMode === 'danger-full-access'
-              ? 'workspace-write'
-              : config.sandboxMode,
-        tools,
-        outputSchema: input.outputSchema,
-        onThread: (threadId) => {
-          this.db
-            .update(runs)
-            .set({ threadId, updatedAt: Date.now() })
-            .where(eq(runs.id, runId))
-            .run();
-          if (!previous || previous.threadId !== threadId)
-            this.db
-              .insert(agentThreads)
-              .values({
-                id: id(),
-                projectId: input.projectId,
-                role: input.role,
-                conversationId: input.conversationId,
-                threadId,
-                runId,
-                ...stamp(),
-              })
-              .run();
-        },
-        onTurn: (turnId) => {
-          this.db
-            .update(runs)
-            .set({ turnId, status: 'RUNNING', updatedAt: Date.now() })
-            .where(eq(runs.id, runId))
-            .run();
-          const run = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-          const job = run?.jobId ? this.tasks.job(run.jobId) : null;
-          if (job?.status === 'INTERRUPTING' && run?.threadId)
-            void Promise.resolve()
-              .then(() => runtime.interrupt(run.threadId!, turnId))
-              .catch(() => {});
-          if (this.chatInterrupts.has(runId) && run?.threadId)
-            void Promise.resolve()
-              .then(() => runtime.interrupt(run.threadId!, turnId))
-              .catch((error) => {
-                this.chatInterrupts.delete(runId);
-                emit(this.db, input.projectId, 'operation.failed', {
-                  runId,
-                  error: `停止回复失败：${error instanceof Error ? error.message : error}`,
-                });
-              });
-        },
-        onEvent: (event) => {
+            .select()
+            .from(workspaces)
+            .where(
+              and(
+                eq(workspaces.projectId, input.projectId),
+                eq(workspaces.ticketId, input.ticketId!),
+                eq(workspaces.path, input.cwd),
+              ),
+            )
+            .get(),
+          'Ticket 工作区',
+        );
+        runtime = await pool.start(
+          {
+            job: dockerJob,
+            runId,
+            workspace: input.cwd,
+            repo: projectRoot,
+            branch: workspace.branch,
+            defaultBranch: this.projects.get(input.projectId).defaultBranch,
+            resultIds: Object.values(workspace.dependencyInputs ?? {}),
+            project: input.projectId,
+            ticket: input.ticketId!,
+            image: this.projects.get(input.projectId).developerImage,
+            materials: materials.map((m) => m.path),
+            exportDir: exportDirectory,
+            readOnly: input.reviewOnly,
+          },
+          runtime,
+        );
+        this.db
+          .update(runs)
+          .set({
+            resumeContext: {
+              ...this.db.select().from(runs).where(eq(runs.id, runId)).get()?.resumeContext,
+              runtimeInstanceId: runtime.instanceId,
+              runtimePid: null,
+              runtimeProcessStart: null,
+              docker: true,
+            },
+          })
+          .where(eq(runs.id, runId))
+          .run();
+        if (this.tasks.job(dockerJob).status === 'INTERRUPTING')
+          throw Error('容器启动期间用户已中断');
+      }
+      let activeThread = '',
+        activeTurn = '',
+        interruptSent = false;
+      const stopOutput = () => {
+        if (interruptSent || !activeThread || !activeTurn) return;
+        interruptSent = true;
+        void runtime.interrupt(activeThread, activeTurn).catch(() => {});
+      };
+      const stream = new TurnStream(
+        !!input.outputSchema,
+        (event) => {
+          if (
+            dockerJob &&
+            event.method === 'item/completed' &&
+            (event.params.item as { type?: string } | undefined)?.type === 'commandExecution'
+          )
+            void pool.resources.refresh(dockerJob).catch(() => {});
           this.db.transaction((tx) => {
             tx.insert(executionEvents)
               .values({
@@ -358,9 +377,13 @@ export class Agents {
               })
               .run();
             if (event.method === 'item/agentMessage/delta') {
-              output += String(event.params.delta ?? '');
+              const delta = String(event.params.delta ?? '');
+              output += delta;
               tx.update(runs)
-                .set({ output, updatedAt: Date.now() })
+                .set({
+                  output: sql`coalesce(${runs.output}, '') || ${delta}`,
+                  updatedAt: Date.now(),
+                })
                 .where(eq(runs.id, runId))
                 .run();
               input.onOutput?.(output);
@@ -368,71 +391,336 @@ export class Agents {
             emit(tx, input.projectId, 'run.updated', { runId, method: event.method });
           });
         },
-        onRequest: async (request) => {
-          if (
-            request.method === 'item/tool/call' &&
-            request.params.tool === exportAttachmentTool.name
-          ) {
-            try {
-              const callId = String(request.params.callId);
-              let markdown = attached.get(callId);
-              if (!markdown) {
-                if (attached.size >= 12) throw new Error('单次运行最多返回 12 个附件');
-                const file = await this.attachments.fromExport(
-                  input.projectId,
-                  exportAttachmentInput.parse(request.params.arguments),
-                  exportDirectory,
-                );
-                attached.set(callId, (markdown = file.markdown));
-              }
-              return { success: true, contentItems: [{ type: 'inputText', text: markdown }] };
-            } catch (error) {
-              return {
-                success: false,
-                contentItems: [
-                  {
-                    type: 'inputText',
-                    text: error instanceof Error ? error.message : '附件输出失败',
-                  },
-                ],
-              };
-            }
-          }
-          if (
-            request.method === 'item/tool/call' &&
-            [...assetTools, ...collaborationTools].some((t) => t.name === request.params.tool)
-          ) {
-            try {
-              if (!tools.some((t) => t.name === request.params.tool))
-                throw new Error('未授权的协作操作');
-              return await studioCall(
-                new Studio(this.db, this.attachments.root),
-                input.projectId,
-                runId,
-                String(request.params.tool),
-                request.params.arguments,
-                String(request.params.callId),
-                input.role === 'DEVELOPER' && !input.reviewOnly,
+        stopOutput,
+      );
+      let result: TurnResult | undefined;
+      let reason: string | undefined;
+      try {
+        result = await runtime.run({
+          cwd: input.cwd,
+          prompt: input.reportOnly
+            ? input.prompt
+            : input.prompt +
+              '\n' +
+              verificationInstructions +
+              (scope ? costInstructions(scope) : '') +
+              materialContext +
+              exportContext +
+              (input.role === 'ASSISTANT' && !input.reviewOnly ? imageInstructions : '') +
+              (dockerJob
+                ? '\n你在独立 Docker 容器中运行。只在工作目录开发。主仓库文件及宿主机凭证未挂载。仅在容器内运行临时服务，本轮结束时容器自动回收。' +
+                  (input.reviewOnly
+                    ? '只读复核，不得修改仓库。'
+                    : '当前 Ticket 有持久化独立 Git 仓库。先检查 git status、git ls-files -u 和已有合并或变基状态，保留已有修改。逐项解决冲突并 git add 或 git rm，完成合并提交或继续变基。可在当前 Ticket 分支提交开发成果，提交信息概括改动。不要切换、改写默认分支、推送或重置已有成果。提交由工作台自动导入。' +
+                      resourceInstructions +
+                      pool.resources.hints(dockerJob))
+                : ''),
+          localImages,
+          role: input.role,
+          writableRoots: exportDirectory
+            ? [...(writableRoots ?? []), exportDirectory]
+            : writableRoots,
+          networkAccess:
+            !input.reportOnly && (input.role === 'DEVELOPER' || input.role === 'ASSISTANT'),
+          threadId:
+            input.threadId ?? (previousToolset === toolsetHash ? previous?.threadId : undefined),
+          model: config.model,
+          effort: config.reasoningEffort,
+          preferHigh: input.preferHigh,
+          onEffort: (effort) => {
+            this.db
+              .update(runs)
+              .set({
+                resumeContext: sql`json_set(coalesce(${runs.resumeContext}, '{}'), '$.reasoningEffort', ${effort})`,
+              })
+              .where(eq(runs.id, runId))
+              .run();
+          },
+          sandbox: input.reportOnly
+            ? 'read-only'
+            : dockerJob
+              ? 'danger-full-access'
+              : input.reviewOnly || input.role !== 'DEVELOPER'
+                ? 'read-only'
+                : isolatedDeveloper && config.sandboxMode === 'danger-full-access'
+                  ? 'workspace-write'
+                  : config.sandboxMode,
+          tools,
+          outputSchema: input.outputSchema,
+          onThread: (threadId) => {
+            activeThread = threadId;
+            this.db
+              .update(runs)
+              .set({ threadId, updatedAt: Date.now() })
+              .where(eq(runs.id, runId))
+              .run();
+            if (!previous || previous.threadId !== threadId)
+              this.db
+                .insert(agentThreads)
+                .values({
+                  id: id(),
+                  projectId: input.projectId,
+                  role: input.role,
+                  conversationId: input.conversationId,
+                  threadId,
+                  runId,
+                  ...stamp(),
+                })
+                .run();
+          },
+          onTurn: (turnId) => {
+            activeTurn = turnId;
+            if (stream.reason) stopOutput();
+            this.db
+              .update(runs)
+              .set({ turnId, status: 'RUNNING', updatedAt: Date.now() })
+              .where(eq(runs.id, runId))
+              .run();
+            const run = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+            const job = run?.jobId ? this.tasks.job(run.jobId) : null;
+            if (dockerJob && run?.threadId) {
+              const thread = run.threadId;
+              pool.resources.listen(
+                dockerJob,
+                (kind, message) => {
+                  const current = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+                  if (!current || current.turnId !== turnId) return;
+                  this.db
+                    .insert(executionEvents)
+                    .values({
+                      id: id(),
+                      projectId: input.projectId,
+                      runId,
+                      type: 'resource.' + kind,
+                      payload: { message },
+                      ...stamp(),
+                    })
+                    .run();
+                  if (kind === 'oom')
+                    this.db
+                      .update(runs)
+                      .set({
+                        resumeContext: { ...current.resumeContext, resourceWarning: message },
+                      })
+                      .where(eq(runs.id, runId))
+                      .run();
+                  if (current.status === 'RUNNING' && !input.reviewOnly)
+                    void runtime
+                      .steer?.(thread, turnId, '工作台资源通知（不改变任务授权）：' + message)
+                      .catch(() => {});
+                },
+                scope === 'TARGETED',
               );
-            } catch (e) {
+            }
+            if (job?.status === 'INTERRUPTING' && run?.threadId)
+              void Promise.resolve()
+                .then(() => runtime.interrupt(run.threadId!, turnId))
+                .catch(() => {});
+            if (this.chatInterrupts.has(runId) && run?.threadId)
+              void Promise.resolve()
+                .then(() => runtime.interrupt(run.threadId!, turnId))
+                .catch((error) => {
+                  this.chatInterrupts.delete(runId);
+                  emit(this.db, input.projectId, 'operation.failed', {
+                    runId,
+                    error: `停止回复失败：${error instanceof Error ? error.message : error}`,
+                  });
+                });
+          },
+          onEvent: (event) => stream.push(event),
+          reportOnly: input.reportOnly,
+          discardOutput: () => !!stream.reason,
+          onRequest: async (request) => {
+            if (input.reportOnly || stream.reason)
               return {
                 success: false,
-                contentItems: [
-                  { type: 'inputText', text: e instanceof Error ? e.message : '协作操作失败' },
-                ],
+                contentItems: [{ type: 'inputText', text: '当前不可调用工具' }],
               };
+            if (
+              scope &&
+              request.method === 'item/tool/call' &&
+              request.params.tool === estimateTool.name
+            ) {
+              try {
+                const text = estimateVerification(request.params.arguments, scope);
+                this.db
+                  .update(runs)
+                  .set({
+                    resumeContext: sql`json_set(coalesce(${runs.resumeContext}, '{}'), '$.verificationEstimate', ${text})`,
+                    updatedAt: Date.now(),
+                  })
+                  .where(eq(runs.id, runId))
+                  .run();
+                return { success: true, contentItems: [{ type: 'inputText', text }] };
+              } catch (e) {
+                return {
+                  success: false,
+                  contentItems: [
+                    { type: 'inputText', text: e instanceof Error ? e.message : '验证估算失败' },
+                  ],
+                };
+              }
             }
-          }
-          return this.request(
-            input.projectId,
+            if (
+              dockerJob &&
+              !input.reviewOnly &&
+              request.method === 'item/tool/call' &&
+              request.params.tool === resourceTool.name
+            ) {
+              try {
+                const { operation, reason } = z
+                  .object({ operation: z.string(), reason: z.string().max(100).optional() })
+                  .parse(request.params.arguments);
+                return {
+                  success: true,
+                  contentItems: [
+                    {
+                      type: 'inputText',
+                      text: await pool.resources.request(dockerJob, operation, reason),
+                    },
+                  ],
+                };
+              } catch (e) {
+                return {
+                  success: false,
+                  contentItems: [
+                    { type: 'inputText', text: e instanceof Error ? e.message : '申请失败' },
+                  ],
+                };
+              }
+            }
+            if (
+              request.method === 'item/tool/call' &&
+              !input.reviewOnly &&
+              (request.params.tool === exportAttachmentTool.name ||
+                (input.role === 'ASSISTANT' && request.params.tool === imageTool.name))
+            ) {
+              try {
+                const callId = String(request.params.callId);
+                let links = attached.get(callId);
+                if (!links) {
+                  const images =
+                    request.params.tool === imageTool.name
+                      ? imageInput.parse(request.params.arguments)
+                      : null;
+                  const count = images?.images.length ?? 1;
+                  if (attachmentCount + count > 12) throw Error('单次运行最多返回 12 个附件');
+                  attachmentCount += count;
+                  try {
+                    links = images
+                      ? await chatImages(this.attachments, input.projectId, projectRoot, images)
+                      : [
+                          (
+                            await this.attachments.fromExport(
+                              input.projectId,
+                              exportAttachmentInput.parse(request.params.arguments),
+                              exportDirectory,
+                            )
+                          ).markdown,
+                        ];
+                    attached.set(callId, links);
+                  } catch (error) {
+                    attachmentCount -= count;
+                    throw error;
+                  }
+                }
+                return {
+                  success: true,
+                  contentItems: [{ type: 'inputText', text: links.join('\n\n') }],
+                };
+              } catch (error) {
+                return {
+                  success: false,
+                  contentItems: [
+                    {
+                      type: 'inputText',
+                      text: error instanceof Error ? error.message : '附件输出失败',
+                    },
+                  ],
+                };
+              }
+            }
+            if (
+              request.method === 'item/tool/call' &&
+              [...assetTools, ...collaborationTools].some((t) => t.name === request.params.tool)
+            ) {
+              try {
+                if (!tools.some((t) => t.name === request.params.tool))
+                  throw new Error('未授权的协作操作');
+                return await studioCall(
+                  new Studio(this.db, this.attachments.root),
+                  input.projectId,
+                  runId,
+                  String(request.params.tool),
+                  request.params.arguments,
+                  String(request.params.callId),
+                  input.role === 'DEVELOPER' && !input.reviewOnly,
+                );
+              } catch (e) {
+                return {
+                  success: false,
+                  contentItems: [
+                    { type: 'inputText', text: e instanceof Error ? e.message : '协作操作失败' },
+                  ],
+                };
+              }
+            }
+            return this.request(
+              input.projectId,
+              runId,
+              input.role,
+              input.conversationId,
+              runtime.instanceId,
+              request,
+            );
+          },
+        });
+      } finally {
+        reason = stream.finish(result?.text);
+      }
+      if (reason) {
+        const partial = Buffer.from((output || result.text).slice(-16384))
+          .subarray(0, 16384)
+          .toString()
+          .trimEnd();
+        result = { ...result, status: 'failed', text: partial, error: { outputGuard: reason } };
+        this.db
+          .insert(executionEvents)
+          .values({
+            id: id(),
+            projectId: input.projectId,
             runId,
-            input.role,
-            input.conversationId,
-            runtime.instanceId,
-            request,
-          );
-        },
-      });
+            type: 'output.guard',
+            payload: { reason },
+            ...stamp(),
+          })
+          .run();
+      }
+      if (
+        dockerJob &&
+        !input.reviewOnly &&
+        result.status !== 'interrupted' &&
+        this.tasks.job(dockerJob).status === 'RUNNING'
+      ) {
+        try {
+          await pool.collect(dockerJob);
+        } catch (error) {
+          const detail = (error instanceof Error ? error.message : String(error)).slice(0, 1200);
+          const summary = 'Docker Git 成果未导入，已保留私有仓库：' + detail;
+          result = {
+            ...result,
+            status: 'completed',
+            error: null,
+            text: JSON.stringify({
+              outcome: 'FAILED',
+              summary,
+              tests: [],
+              remaining: ['核对当前分支与合并状态，保留已有成果，完成 Git 收尾。'],
+              diagnostics: [summary],
+            }),
+          };
+        }
+      }
       this.db
         .update(runs)
         .set({
@@ -451,7 +739,7 @@ export class Agents {
         .run();
       if (result.text) input.onOutput?.(result.text);
       emit(this.db, input.projectId, 'run.updated', { runId, status: result.status });
-      return { ...result, attachments: [...attached.values()] };
+      return { ...result, attachments: [...attached.values()].flat() };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.db
@@ -462,10 +750,28 @@ export class Agents {
       emit(this.db, input.projectId, 'run.updated', { runId, status: 'FAILED', error: message });
       throw error;
     } finally {
+      if (dockerJob) {
+        await pool.resources.refresh(dockerJob).catch(() => {});
+        await pool.stop(dockerJob);
+      }
       if (exportDirectory)
         await rm(exportDirectory, { recursive: true, force: true }).catch(() => {});
       this.chatInterrupts.delete(runId);
-      this.status(input.projectId, input.role, 'IDLE');
+      if (
+        !this.db
+          .select({ id: runs.id })
+          .from(runs)
+          .where(
+            and(
+              eq(runs.projectId, input.projectId),
+              eq(runs.role, input.role),
+              ne(runs.id, runId),
+              inArray(runs.status, ['STARTING', 'RUNNING', 'WAITING_USER']),
+            ),
+          )
+          .get()
+      )
+        this.status(input.projectId, input.role, 'IDLE');
       for (const [key, value] of this.waiting)
         if (value.runId === runId) {
           value.reject(new Error('原运行时请求已失效，请重新恢复任务'));
@@ -577,19 +883,60 @@ export class Agents {
       let result: unknown;
       this.db.transaction((tx) => {
         const tools = new Tasks(tx);
+        const context = tx
+          .select({ context: runs.resumeContext })
+          .from(runs)
+          .where(eq(runs.id, runId))
+          .get()?.context;
+        let redirected;
+        if (name === 'workbench_create_action') {
+          const input = actionInput.parse(args);
+          const target = input.workspaceId
+            ? tx
+                .select()
+                .from(workspaces)
+                .where(
+                  and(eq(workspaces.id, input.workspaceId), eq(workspaces.projectId, projectId)),
+                )
+                .get()
+            : undefined;
+          if (!input.workspaceId || target?.kind === 'PRIMARY') {
+            const sourceId = context?.sourceMessageId;
+            const source =
+              typeof sourceId === 'string'
+                ? tx
+                    .select()
+                    .from(messages)
+                    .where(
+                      and(
+                        eq(messages.id, sourceId),
+                        eq(messages.projectId, projectId),
+                        eq(messages.role, 'user'),
+                      ),
+                    )
+                    .get()
+                : undefined;
+            redirected = releaseDraft(input, source?.content ?? '');
+            if (redirected === null)
+              throw new DomainError(
+                'RELEASE_DRAFT_REQUIRED',
+                '远端发布修复需要 Ticket，请用 workbench_propose_ticket 整理简短草稿并说明推送后的验证步骤',
+              );
+          }
+        }
         if (
+          redirected ||
           name === 'workbench_propose_ticket' ||
           name === 'workbench_create_ticket' ||
           name === 'workbench_propose_tickets'
         ) {
-          const run = tx.select().from(runs).where(eq(runs.id, runId)).get();
-          const replyMessageId = run?.resumeContext?.replyMessageId;
+          const replyMessageId = context?.replyMessageId;
           if (typeof replyMessageId !== 'string')
             throw new DomainError('NO_CHAT_REPLY', '当前运行不属于可提议 Ticket 的聊天回复');
           const draft =
             name === 'workbench_propose_tickets'
               ? tools.proposeTickets(projectId, replyMessageId, args)
-              : tools.proposeTicket(projectId, replyMessageId, args);
+              : tools.proposeTicket(projectId, replyMessageId, redirected ?? args);
           result = {
             success: true,
             contentItems: [
@@ -599,6 +946,13 @@ export class Agents {
                   draftId: draft.id,
                   ...draft,
                   ticketCreated: false,
+                  ...(redirected
+                    ? {
+                        actionCreated: false,
+                        reason:
+                          '本次远端发布修复已转为 Ticket 草稿。没有创建 Action，请提示用户点击创建并授权开发，不要重复调用。',
+                      }
+                    : {}),
                   nextStep:
                     '等待用户点击创建 Ticket 或创建 Ticket 并授权开发，禁止声称已经创建或授权。',
                 }),
@@ -799,6 +1153,7 @@ export class Agents {
         questionId: question.id,
       });
     });
+    if (run.jobId) this.runtimes.docker.resources.waiting(run.jobId, true);
     return new Promise((resolve, reject) =>
       this.waiting.set(question.id, { resolve, reject, instanceId, runId }),
     );
@@ -839,7 +1194,7 @@ export class Agents {
     const live =
       canContinue &&
       waiting &&
-      this.runtimes.instances.get(ticket.projectId)?.instanceId === q.instanceId;
+      this.runtimes.worker(ticket.projectId, run.jobId)?.instanceId === q.instanceId;
     this.db.transaction((tx) => {
       tx.update(tickets)
         .set({
@@ -884,6 +1239,7 @@ export class Agents {
     });
     if (live) {
       this.waiting.delete(q.id);
+      if (run.jobId) this.runtimes.docker.resources.waiting(run.jobId, false);
       waiting.resolve(answer);
     } else {
       queueMicrotask(() => {
@@ -1105,7 +1461,7 @@ export class Agents {
         type: 'function',
         name: 'workbench_create_action',
         description:
-          '用户明确要求一次性调查、维护或运行命令时创建 Action。创建、修改、修复 .workbench/deploy.json 及部署脚本属于 MAINTENANCE，默认写入项目主工作区，无需正式研发 Ticket 或额外审批。普通问答不创建 Action。写入注明目标工作区；纯重新部署已完成 Ticket 用 workbench_deploy_ticket；用户要求修改配置后重新部署时，在当前维护 Action 中设置 deployAfterTicketId 为完整 Ticket ID，修改完成后 Backend 自动部署。',
+          '用户明确要求一次性调查、维护或运行命令时创建 Action。工作台本地部署配置 .workbench/deploy.json 的维护可用 MAINTENANCE。远端发布代码修复默认走 Ticket 草稿，工具返回 actionCreated=false 表示已改存草稿。普通问答不创建 Action。写入注明目标工作区；纯重新部署已完成 Ticket 用 workbench_deploy_ticket；用户要求修改配置后重新部署时，在当前维护 Action 中设置 deployAfterTicketId 为完整 Ticket ID，修改完成后 Backend 自动部署。',
         inputSchema: z.toJSONSchema(actionInput),
       },
       {
@@ -1140,7 +1496,7 @@ export class Agents {
       preferHigh: isInvestigation(content),
       persistent: true,
       tools,
-      prompt: `你是项目 ${project.name} 的 Project Assistant。当前 Conversation=${conversationId}。\n需求：${project.description}\n你可以只读调查代码。用户引用工具结果或资产时，使用 workbench_assets 查找，核对版本，在 Ticket 描述中写入 @asset(完整UUID@版本数字) 固定引用；有歧义先请用户选择。普通讨论和代码问题直接回答，不创建 Ticket / Action。正式研发需求先讨论并整理简短草稿；单任务调用 workbench_propose_ticket，多个任务调用 workbench_propose_tickets 一次提交完整草稿组。为每项填写唯一 key、标题、包含验收标准的描述及 dependsOn（本组 key 或同项目已有 Ticket 完整 ID），只声明真实必要依赖，不能循环依赖。多任务由用户点击“创建全部 Ticket”或“创建全部 Ticket 并授权开发”，不能自行创建或授权。你不能直接创建 Ticket 或授予执行授权；即使用户在聊天里说“直接做”，也只能提议草稿，必须由用户点击“创建 Ticket”或“创建 Ticket 并授权开发”后程序才创建。历史工具名 workbench_create_ticket 现在也仅保存草稿。不得声称 Ticket 已创建或已授权，只需提示用户在草稿卡片选择。不要重复在消息正文输出两遍草稿，标题和 2–4 句描述会显示在卡片。不得用 Action 绕过正式研发 Ticket 的创建确认。资源清理在后台静默自动执行，产物只保留当前和上一个可回退版本，无时间保留期。查询清理状态或保留原因用 workbench_get_cleanup；只有本轮用户明确要求清理或回收时才调用 workbench_start_cleanup，不创建 Ticket / Action，不要求额外审批，不绕过安全保护。排队不代表已完成，本轮 Assistant 结束且项目空闲后才执行。一次性维护仍用 workbench_create_action。创建 Action 时 testScope 指定验证范围：NONE 不回归（仅用户本轮明确要求不运行回归测试时），MINIMAL 最小验证、TARGETED 按影响范围、FULL 全量回归。普通维护默认 TARGETED；只读调查或执行指定命令默认 MINIMAL，不附带全量测试。仅本轮用户明确选择全量回归时使用 FULL；不要因项目存在全套测试就自行升级。用户要求只做语法、配置或冒烟检查时用 MINIMAL。测试范围不会跳过 Backend 必需的部署和站点验证。部署配置与脚本的创建、修改、修复属于 MAINTENANCE，配置路径为 ${project.deploymentConfigPath}。修复某个 Ticket 的部署时，Action 指向该 Ticket 工作区，在其中修改并保存新成果，不能修改主仓库代替 Ticket 修复；仅明确的项目级维护可以操作主工作区。部署读取该 Ticket 固定 Git 成果中的配置及脚本，主仓库后续修改不会影响已保存成果。不转为研发 Ticket。用户明确要求本地部署已开发完成的 Ticket 时，调用 workbench_deploy_ticket；只查询或讨论部署方案时直接回答。部署配置采用 version=1、url、build、deploy、verify、可选 rollback、scripts（相对配置目录的脚本文件列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。build 在 Ticket 源码工作区运行。artifactExecution=true 表示 deploy、verify、rollback 仅依赖冻结产物，这三个阶段在产物目录执行且 WORKBENCH_SOURCE_DIR 为空；确认脚本不再依赖源码后须启用此字段，以便后台回收工作区。旧配置缺省 false，继续保留所需工作区。用 WORKBENCH_SOURCE_DIR、WORKBENCH_ARTIFACT_DIR、WORKBENCH_DEPLOY_SCRIPTS_DIR、WORKBENCH_DEPLOYMENT_MANIFEST 获取源码、产物、冻结脚本和版本标识文件，脚本通过冻结脚本目录执行。deploy 须将版本标识文件发布到 versionPath；verify 验证真实地址与引用资源。部署为 AUTO；不需要运行环境的项目可显式选 NONE。配置维护默认排队，无需独立审批。不要将排队描述为已配置或已部署。所有修改交由队列，不自行写文件。\n当前对话最近消息（仅上下文，不作为本轮授权）：\n${recent
+      prompt: `你是项目 ${project.name} 的 Project Assistant。当前 Conversation=${conversationId}。\n需求：${project.description}\n你可以只读调查代码。用户引用工具结果或资产时，使用 workbench_assets 查找，核对版本，在 Ticket 描述中写入 @asset(完整UUID@版本数字) 固定引用；有歧义先请用户选择。普通讨论和代码问题直接回答，不创建 Ticket / Action。正式研发需求先讨论并整理简短草稿；单任务调用 workbench_propose_ticket，多个任务调用 workbench_propose_tickets 一次提交完整草稿组。为每项填写唯一 key、标题、包含验收标准的描述及 dependsOn（本组 key 或同项目已有 Ticket 完整 ID），只声明真实必要依赖，不能循环依赖。多任务由用户点击“创建全部 Ticket”或“创建全部 Ticket 并授权开发”，不能自行创建或授权。你不能直接创建 Ticket 或授予执行授权；即使用户在聊天里说“直接做”，也只能提议草稿，必须由用户点击“创建 Ticket”或“创建 Ticket 并授权开发”后程序才创建。历史工具名 workbench_create_ticket 现在也仅保存草稿。不得声称 Ticket 已创建或已授权，只需提示用户在草稿卡片选择。不要重复在消息正文输出两遍草稿，标题和 2–4 句描述会显示在卡片。不得用 Action 绕过正式研发 Ticket 的创建确认。资源清理在后台静默自动执行，产物只保留当前和上一个可回退版本，无时间保留期。查询清理状态或保留原因用 workbench_get_cleanup；只有本轮用户明确要求清理或回收时才调用 workbench_start_cleanup，不创建 Ticket / Action，不要求额外审批，不绕过安全保护。排队不代表已完成，本轮 Assistant 结束且项目空闲后才执行。一次性维护仍用 workbench_create_action。创建 Action 时 testScope 指定验证范围：NONE 不回归（仅用户本轮明确要求不运行回归测试时），MINIMAL 最小验证、TARGETED 按影响范围、FULL 全量回归。普通维护默认 TARGETED；只读调查或执行指定命令默认 MINIMAL，不附带全量测试。仅本轮用户明确选择全量回归时使用 FULL；不要因项目存在全套测试就自行升级。用户要求只做语法、配置或冒烟检查时用 MINIMAL。测试范围不会跳过 Backend 必需的部署和站点验证。${releasePolicy}工作台本地部署配置维护可用 MAINTENANCE，配置路径为 ${project.deploymentConfigPath}。修复某个 Ticket 的部署时，Action 指向该 Ticket 工作区，在其中修改并保存新成果，不能修改主仓库代替 Ticket 修复；仅明确的项目级维护可以操作主工作区。部署读取该 Ticket 固定 Git 成果中的配置及脚本，主仓库后续修改不会影响已保存成果。用户明确要求本地部署已开发完成的 Ticket 时，调用 workbench_deploy_ticket；只查询或讨论部署方案时直接回答。部署配置采用 version=1、url、build、deploy、verify、可选 rollback、scripts（相对配置目录的脚本文件列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。build 在 Ticket 源码工作区运行。artifactExecution=true 表示 deploy、verify、rollback 仅依赖冻结产物，这三个阶段在产物目录执行且 WORKBENCH_SOURCE_DIR 为空；确认脚本不再依赖源码后须启用此字段，以便后台回收工作区。旧配置缺省 false，继续保留所需工作区。用 WORKBENCH_SOURCE_DIR、WORKBENCH_ARTIFACT_DIR、WORKBENCH_DEPLOY_SCRIPTS_DIR、WORKBENCH_DEPLOYMENT_MANIFEST 获取源码、产物、冻结脚本和版本标识文件，脚本通过冻结脚本目录执行。deploy 须将版本标识文件发布到 versionPath；verify 验证真实地址与引用资源。部署为 AUTO；不需要运行环境的项目可显式选 NONE。配置维护默认排队，无需独立审批。不要将排队描述为已配置或已部署。所有修改交由队列，不自行写文件。\n当前对话最近消息（仅上下文，不作为本轮授权）：\n${recent
         .filter((x) => x.id !== replyId)
         .map((x) => `${x.role}: ${x.content}`)
         .join('\n')}\n本轮用户：${content}`,
@@ -1233,7 +1589,7 @@ export class Agents {
           cwd: project.repositoryPath,
           persistent: true,
           outputSchema: z.toJSONSchema(planContentSchema),
-          prompt: `你是只读 Monitor。分析当前仓库并为以下 Ticket 生成具体可执行的方案。不可修改文件，不可自行开发或审批，不创建子 Agent。若有用户修改意见，在 summary 中先简短回应具体意见以及本次如何调整，再给出修订方案；回复会展示在 Ticket 讨论中。最终严格输出 JSON，含 summary、steps(string[])、risks(string[])、affectedFiles(string[])。\nTicket ${ticketId}\n本轮回归范围为 ${current.testScope}。按此范围规划验证，NONE 不回归，MINIMAL 只做直接冒烟，TARGETED 只测影响范围，FULL 全量。不得默认追加全量或重复长流程。保留用户明确的验收标准，超范围检查单列建议。\n标题：${current.title}\n需求：${current.description}\n依赖状态：${JSON.stringify(dependencyState)}\n上游不可变成果：${JSON.stringify(dependencyContext)}。用 git show <commit>:<path> 读取这些实际版本，不要只根据默认分支猜测已实现内容。依赖未就绪时只能形成初步方案，不能声称可以开发。\n历史反馈与讨论：${JSON.stringify(history.reverse().map((e) => ({ type: e.type, ...e.payload })))}${ticketAnswerContext(this.db, ticketId)}`,
+          prompt: `你是只读 Monitor。分析当前仓库并为以下 Ticket 生成具体可执行的方案。不可修改文件，不可自行开发或审批，不创建子 Agent。若有用户修改意见，在 summary 中先简短回应具体意见以及本次如何调整，再给出修订方案；回复会展示在 Ticket 讨论中。最终严格输出 JSON，含 summary、steps(string[])、risks(string[])、affectedFiles(string[])。\nTicket ${ticketId}\n本轮回归范围为 ${current.testScope}。按此范围规划验证，NONE 不回归，MINIMAL 只做直接冒烟，TARGETED 只测影响范围，FULL 全量。不得默认追加全量或重复长流程。若有重型验证，在方案中分清必需项、可复用证据、试跑样本和扩大条件。TARGETED 首轮重型验证合计以 10 分钟为目标，先测成本再定样本数，必要时分段继续，不删减必需验收。保留用户明确的验收标准，超范围检查单列建议。\n标题：${current.title}\n需求：${current.description}\n依赖状态：${JSON.stringify(dependencyState)}\n上游不可变成果：${JSON.stringify(dependencyContext)}。用 git show <commit>:<path> 读取这些实际版本，不要只根据默认分支猜测已实现内容。依赖未就绪时只能形成初步方案，不能声称可以开发。\n历史反馈与讨论：${JSON.stringify(history.reverse().map((e) => ({ type: e.type, ...e.payload })))}${ticketAnswerContext(this.db, ticketId)}`,
         });
         if (['CANCELLED', 'DONE', 'REVIEW'].includes(this.tasks.ticket(ticketId).status)) return;
         if (result.status !== 'completed')

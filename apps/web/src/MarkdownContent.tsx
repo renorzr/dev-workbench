@@ -1,3 +1,4 @@
+import { ImageGallery, pictures, groupPictures } from './ImageGallery';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { attachmentUrl } from '@workbench/shared/attachments';
@@ -10,7 +11,12 @@ function mediaType(path: string) {
   return null;
 }
 
+const rehypePlugins = [groupPictures];
 const components: Components = {
+  p: ({ node, children }) => {
+    const images = pictures(node);
+    return images.length ? <ImageGallery images={images} /> : <p>{children}</p>;
+  },
   a: ({ href, children }) => {
     const attachment = href && attachmentUrl(href);
     if (attachment) {
@@ -60,7 +66,7 @@ const components: Components = {
 export function RenderMarkdown({ text, className = '' }: { text: string; className?: string }) {
   return (
     <div className={`markdown ${className}`.trim()}>
-      <Markdown remarkPlugins={remarkPlugins} components={components}>
+      <Markdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components}>
         {text}
       </Markdown>
     </div>

@@ -105,7 +105,18 @@ export const executionReportSchema = z.object({
   diagnostics: z.array(z.string().trim().min(1)).default([]),
   coverage: testCoverageSchema.optional(),
 });
+export const developerSettings = z.object({
+  developerMode: z.enum(['NATIVE', 'DOCKER']).default('NATIVE'),
+  developerImage: z
+    .string()
+    .trim()
+    .max(200)
+    .regex(/^(?:[a-z0-9][a-z0-9._:/@-]*|Dockerfile)$/)
+    .default('dev-workbench/developer:1'),
+  parallelTickets: z.number().int().min(1).max(3).default(3),
+});
 export const projectInput = z.object({
+  ...developerSettings.shape,
   name: z.string().trim().min(1).max(100),
   repositoryPath: z.string().min(1),
   description: z.string().max(4000).default(''),
@@ -221,6 +232,9 @@ export type PendingQuestion = {
 };
 
 export interface Project {
+  developerMode?: 'NATIVE' | 'DOCKER';
+  developerImage?: string;
+  parallelTickets?: number;
   reviewBatchSize?: number;
   reviewLockId?: string | null;
   autoCleanupEnabled?: boolean;
@@ -429,6 +443,24 @@ export interface JobDeployment {
   lastOutputAt?: number;
 }
 export interface Job {
+  container?: {
+    name: string;
+    state: string;
+    memoryMiB: number;
+    cpu: number;
+    currentMiB?: number;
+    waitingSince?: number;
+    grantedAt?: number;
+    queuePosition?: number;
+    priorityWait?: boolean;
+    waitingCount?: number;
+    sliceEndsAt?: number;
+    requeuing?: boolean;
+    reason?: string;
+    oomKills?: number;
+    peakMiB: number;
+    cpuPercent: number;
+  };
   deployment?: JobDeployment;
   finalizeRunId?: string;
   lockHeld?: boolean;
@@ -534,6 +566,7 @@ export interface Snapshot {
   actions: Action[];
   jobs: Job[];
   runs: Run[];
+  runCount?: number;
   workspaces: Workspace[];
   agents: Agent[];
   runtime: RuntimeConfig;

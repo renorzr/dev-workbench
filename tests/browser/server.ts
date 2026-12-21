@@ -25,6 +25,24 @@ const { app, workbench } = await createApp({
   databasePath: ':memory:',
   runtimeFactory: () =>
     new BrowserRuntime(async (options) => {
+      if (options.role === 'DEVELOPER' && options.prompt.includes('BROWSER_VERIFICATION_COST')) {
+        await options.onRequest({
+          id: 712,
+          method: 'item/tool/call',
+          params: {
+            tool: 'workbench_estimate_verification',
+            callId: 'browser-estimate',
+            arguments: {
+              stage: '浏览器实测',
+              sampleCount: 3,
+              sampleSeconds: 36,
+              remainingCount: 60,
+              spentSeconds: 36,
+              overheadSeconds: 6,
+            },
+          },
+        });
+      }
       if (
         options.role === 'DEVELOPER' &&
         /BROWSER_(?:LIVE|ENDED)_ANSWER/.test(options.prompt) &&

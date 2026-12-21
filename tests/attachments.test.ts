@@ -133,3 +133,88 @@ it('hands images to Assistant and Developer, carries attachments into drafts, an
     await f.close();
   }
 });
+
+it('publishes real project images from a read-only Assistant and reuses only intact matching files', async () => {
+  const f = await fixture(async (options) => {
+    if (options.role !== 'ASSISTANT') return;
+    expect(options.sandbox).toBe('read-only');
+    expect(options.tools?.some((t) => t.name === 'workbench_images')).toBe(true);
+    const result = await options.onRequest({
+      id: 7,
+      method: 'item/tool/call',
+      params: {
+        callId: 'images',
+        tool: 'workbench_images',
+        arguments: { images: [{ name: '车辆', source: 'vehicle.png' }] },
+      },
+    });
+    expect(result).toMatchObject({ success: true });
+  });
+  try {
+    const { chatImages } = await import('../apps/server/src/modules/chat-images.js');
+    const project = f.project.id,
+      repo = f.project.repositoryPath;
+    const store = f.w.attachments;
+    const file = join(repo, 'vehicle.png');
+    await writeFile(file, png);
+    const conversation = f.w.snapshot(project).conversations[0]!;
+    const started = await f.w.agents.chat(conversation.id, '想看看车辆的样子');
+    const reply = () =>
+      f.store.db.select().from(messages).where(eq(messages.id, started!.id)).get()!;
+    await until(() => reply().status === 'COMPLETED');
+    expect(reply().content).toContain('![车辆.png](');
+    const send = (source: string) =>
+      chatImages(store, project, repo, { images: [{ name: '车辆', source }] });
+    const [first] = await send('vehicle.png');
+    expect(reply().content).toContain(first);
+    const [material] = await store.materials(project, first);
+    await writeFile(material.path, 'damaged');
+    const [next] = await send('vehicle.png');
+    expect(next).not.toBe(first);
+    await writeFile(file, Buffer.concat([png, Buffer.from('change')]));
+    expect(await send('vehicle.png')).not.toEqual([next]);
+    await symlink(file, join(repo, 'link.png'));
+    await expect(send('link.png')).rejects.toThrow();
+    await expect(send('../vehicle.png')).rejects.toThrow();
+    await expect(send('.git/config')).rejects.toThrow();
+    await writeFile(file, 'not an image');
+    await expect(send('vehicle.png')).rejects.toThrow('真实');
+  } finally {
+    await f.close();
+  }
+});
+
+it.runIf(process.env.WB_IMAGE_TEST === '1')(
+  'isolates offline screenshots and invalidates only changed variants',
+  async () => {
+    const f = await fixture();
+    try {
+      const { chatImages } = await import('../apps/server/src/modules/chat-images.js');
+      const run = (html: string) =>
+        chatImages(f.w.attachments, f.project.id, f.project.repositoryPath, {
+          images: [
+            { name: '甲', variant: 'a', files: ['a.css'] },
+            { name: '乙', variant: 'b', files: ['b.css'] },
+          ],
+          html,
+        });
+      const css = join(f.project.repositoryPath, 'a.css');
+      await writeFile(css, 'body{background:red}');
+      await writeFile(join(f.project.repositoryPath, 'b.css'), 'body{background:blue}');
+      const html = `<script>const link=document.createElement('link');link.rel='stylesheet';link.href=new URLSearchParams(location.search).get('variant')+'.css';document.head.append(link)</script><p>preview</p>`;
+      const first = await run(html);
+      expect(first).toHaveLength(2);
+      const paths = await f.w.attachments.materials(f.project.id, first.join('\n'));
+      expect((await readFile(paths[0].path)).equals(await readFile(paths[1].path))).toBe(false);
+      expect(await run(html)).toEqual(first);
+      await writeFile(css, 'body{background:green}');
+      const second = await run(html);
+      expect(second[0]).not.toBe(first[0]);
+      expect(second[1]).toBe(first[1]);
+      await expect(run('<img src="https://external.invalid/files.png">')).rejects.toThrow('未声明');
+    } finally {
+      await f.close();
+    }
+  },
+  60000,
+);

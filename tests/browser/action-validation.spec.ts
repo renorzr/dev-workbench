@@ -37,15 +37,20 @@ test('defaults to affected-module coverage, persists it and reports omitted chec
 }) => {
   const f = await setup(page, 'Default targeted coverage');
   await expect(f.form.getByLabel('验证范围')).toHaveValue('TARGETED');
+  await f.form
+    .getByLabel('操作内容')
+    .fill('BROWSER_VERIFICATION_COST Verify the requested configuration');
   const actionId = await submit(page, f.form);
   const saved = await (await page.request.get(`/api/actions/${actionId}`)).json();
   expect(saved.testScope).toBe('TARGETED');
   const coverage = page.getByRole('region', { name: '测试覆盖报告' });
   await expect(coverage).toContainText('所选：按影响范围');
   await expect(coverage).toContainText('报告范围：按影响范围');
+  await expect(coverage).toContainText('预计合计 762 秒');
   await expect(coverage).toContainText('完整项目回归');
   await expect(coverage).toContainText('未纳入本轮范围');
   await page.reload();
+  await expect(coverage).toContainText('超过首轮 10 分钟目标');
   await expect(coverage).toContainText('所选：按影响范围');
   await page.screenshot({
     path: 'artifacts/browser/action-validation-targeted.png',

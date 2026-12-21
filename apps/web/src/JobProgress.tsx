@@ -43,15 +43,37 @@ export function JobProgress({
   if (!job || (!d && !running) || (compact && !running && !live)) return null;
   const phase = d && (phases[d.phase] ?? d.phase);
   const finished = d?.status === 'READY';
-  const title = !d
-    ? agentStep(action)
-    : live
-      ? '后台' + phase
-      : finished
-        ? '已发布到验收环境'
-        : d.status === 'INTERRUPTED'
-          ? '后台部署已中断'
-          : '后台部署失败';
+  const c = job.container;
+  const state = c?.state === '普通' ? '普通开发' : c?.state === '重型' ? '重型任务' : c?.state;
+  const title = c
+    ? [
+        'Docker',
+        state,
+        c.waitingSince != null ? '已等待 ' + duration(Math.max(0, now - c.waitingSince)) : null,
+        c.queuePosition ? '排队第 ' + c.queuePosition + ' 位' : null,
+        c.priorityWait ? '已等待满 15 分钟，优先分配' : null,
+        c.grantedAt != null ? '已占用 ' + duration(Math.max(0, now - c.grantedAt)) : null,
+        c.waitingCount ? c.waitingCount + ' 个任务等待' : null,
+        c.requeuing
+          ? '让渡后重新排队'
+          : c.sliceEndsAt != null
+            ? now >= c.sliceEndsAt
+              ? '本轮已到期，等待安全让渡'
+              : '本轮剩余 ' + duration(c.sliceEndsAt - now)
+            : null,
+        c.reason,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : !d
+      ? agentStep(action)
+      : live
+        ? '后台' + phase
+        : finished
+          ? '已发布到验收环境'
+          : d.status === 'INTERRUPTED'
+            ? '后台部署已中断'
+            : '后台部署失败';
   const start = d?.createdAt ?? job.startedAt ?? job.createdAt;
   const end = d?.finishedAt ?? (live || !d ? now : job.updatedAt);
   const progress = live && d.progress;
@@ -84,6 +106,19 @@ export function JobProgress({
           {d ? '部署耗时' : '本轮耗时'} {duration(end - start)}
         </span>
       </header>
+      {c && (
+        <div className="job-phases">
+          <span>
+            CPU {c.cpuPercent}% / {c.cpu * 100}%
+          </span>
+          <span>
+            内存 {c.currentMiB ?? '—'} MiB / {c.memoryMiB / 1024} GiB · 峰值 {c.peakMiB} MiB
+          </span>
+          {c.waitingSince != null && <span>普通配额仍可用</span>}
+          {!!c.oomKills && <span>内存不足终止进程 {c.oomKills} 次</span>}
+          <span>{c.name}</span>
+        </div>
+      )}
       {d && (
         <div className="job-phases">
           {action?.reviewBatch && <span>Agent 集成验证已通过</span>}

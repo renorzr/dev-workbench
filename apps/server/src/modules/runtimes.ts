@@ -19,7 +19,29 @@ import {
 } from '@workbench/runtime-adapter';
 import { resolve } from 'node:path';
 export type RuntimeFactory = (projectId: string, cwd: string) => Runtime;
+import { DockerWorkers } from './docker-workers.js';
 export class Runtimes {
+  readonly docker: DockerWorkers;
+  worker(projectId: string, jobId?: string | null) {
+    return (
+      (jobId ? this.docker.running.get(jobId)?.runtime : undefined) ?? this.instances.get(projectId)
+    );
+  }
+  isDocker(projectId: string, jobId?: string | null) {
+    if (!jobId) return false;
+    const j = this.db.select().from(jobs).where(eq(jobs.id, jobId)).get();
+    return (
+      j?.jobType === 'TICKET' &&
+      this.db.select().from(projects).where(eq(projects.id, projectId)).get()?.developerMode ===
+        'DOCKER'
+    );
+  }
+  async stopJob(projectId: string, jobId: string, expected?: string) {
+    if (this.isDocker(projectId, jobId) || this.docker.running.has(jobId))
+      return this.docker.stop(jobId);
+    return this.stop(projectId, expected);
+  }
+
   readonly instances = new Map<string, Runtime>();
   private starting = new Map<string, Promise<Runtime>>();
   private stopping = new Map<string, Promise<void>>();
@@ -34,7 +56,10 @@ export class Runtimes {
     readonly db: Db,
     readonly root: string,
     readonly factory?: RuntimeFactory,
-  ) {}
+    notifyResources: (jobId: string) => void = () => {},
+  ) {
+    this.docker = new DockerWorkers(root, notifyResources);
+  }
   config(projectId: string) {
     return requireValue(
       this.db.select().from(runtimeConfigs).where(eq(runtimeConfigs.projectId, projectId)).get(),
@@ -191,7 +216,7 @@ export class Runtimes {
       void this.start(project.id).catch(() => {});
     }
   }
-  block(projectId: string, error: string) {
+  block(projectId: string, error: string, restart = false) {
     this.db.transaction((tx) => {
       tx.update(runtimeConfigs)
         .set({ runtimeStatus: 'RECOVERING', error, updatedAt: Date.now() })
@@ -203,6 +228,7 @@ export class Runtimes {
         .where(and(eq(jobs.projectId, projectId), inArray(jobs.status, ['CLAIMED', 'RUNNING'])))
         .all();
       for (const job of active) {
+        if (!restart && this.isDocker(projectId, job.id)) continue;
         tx.update(jobs)
           .set({ status: 'BLOCKED', error, updatedAt: Date.now() })
           .where(eq(jobs.id, job.id))
@@ -265,6 +291,16 @@ export class Runtimes {
     });
   }
   async recover() {
+    const hasDocker = this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.developerMode, 'DOCKER'))
+      .get();
+    let dockerStopped = true;
+    if (hasDocker)
+      await this.docker.recover().catch(() => {
+        dockerStopped = false;
+      });
     const interrupted: { projectId: string; runIds: string[]; stopped: boolean; reason: string }[] =
       [];
     for (const config of this.db.select().from(runtimeConfigs).all()) {
@@ -304,13 +340,17 @@ export class Runtimes {
         } catch (e) {
           error += `；${e instanceof Error ? e.message : e}`;
         }
+        if (active.some((r) => this.isDocker(config.projectId, r.jobId))) {
+          stopped = dockerStopped && (stopped || !config.pid);
+          if (!dockerStopped) error += '，无法确认原容器已停机';
+        }
         interrupted.push({
           projectId: config.projectId,
           runIds: active.map((run) => run.id),
           stopped,
           reason: error,
         });
-        this.block(config.projectId, error);
+        this.block(config.projectId, error, true);
         for (const run of active)
           this.db
             .update(runs)
@@ -333,6 +373,7 @@ export class Runtimes {
   }
   async close() {
     this.closed = true;
+    await this.docker.close();
     for (const projectId of new Set([...this.instances.keys(), ...this.retired.keys()]))
       await this.stop(projectId).catch(() => {});
   }

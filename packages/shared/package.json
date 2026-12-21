@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./release": "./src/release.ts",
     "./attachments": "./src/attachments.ts"
   },
   "license": "MPL-2.0"

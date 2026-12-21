@@ -91,6 +91,7 @@ export class BatchReview {
   defer(projectId: string, ticketId: string) {
     const p = this.project(projectId);
     if (p.deploymentMode === 'NONE') return false;
+    if (p.developerMode === 'DOCKER' && p.parallelTickets > 1 && p.reviewBatchSize > 0) return true;
     if (p.reviewLockId || this.pending(projectId)) return true;
     return (
       !!p.reviewBatchSize &&

@@ -105,10 +105,11 @@ if(phase==='rollback') for(const file of ['index.html','.workbench-deployment.js
   };
   const marker = async () =>
     (await (await fetch(url + '/.workbench-deployment.json')).json()).deploymentId as string;
-  const enroll = async () => {
+  const enroll = async (fullInventoryConfigHash?: string) => {
     const registration = await f.w.deployments.staticPublications.register(
       f.project.id,
       targetRelativePath,
+      fullInventoryConfigHash,
     );
     serving = registration.servingPath;
     await writeFile(mapped, 'yes');
@@ -141,7 +142,9 @@ it.each(['public', 'output/site'])(
     try {
       const a = await f.create();
       const before = await readFile(join(f.target, 'index.html'), 'utf8');
-      const registered = await f.enroll();
+      const registered = await f.enroll(
+        relativePath === 'output/site' ? a.deployment.configHash! : undefined,
+      );
       expect(await f.marker()).toBe(a.deployment.id);
       const b = await f.create();
       expect(await f.marker()).toBe(b.deployment.id);
@@ -198,7 +201,7 @@ it('restores the previous live pointer after verification failure without modify
   const f = await setup();
   try {
     const a = await f.create();
-    await f.enroll();
+    await f.enroll(a.deployment.configHash!);
     const before = await readFile(join(f.target, 'index.html'), 'utf8');
     await writeFile(f.fail, 'fail');
     const action = f.w.tasks.createDeploymentAction(f.project.id, a.ticket.id);
@@ -216,7 +219,7 @@ it('recovers a complete frozen publication after restart with no source worktree
   const f = await setup();
   try {
     const a = await f.create();
-    await f.enroll();
+    await f.enroll(a.deployment.configHash!);
     const b = await f.create();
     await f.w.acceptances.request(b.ticket.id, b.deployment.resultId!, b.deployment.id);
     await until(() => f.w.tasks.ticket(b.ticket.id).status === 'DONE');
@@ -298,11 +301,17 @@ it('interrupts verification back to the previous site and keeps a subsequent exp
   const f = await setup();
   try {
     const a = await f.create();
-    await f.enroll();
+    await f.enroll(a.deployment.configHash!);
     await writeFile(f.verifyGate, 'wait');
     const action = f.w.tasks.createDeploymentAction(f.project.id, a.ticket.id);
     await until(() => f.w.deployments.list(a.ticket.id)[0]!.phase === 'VERIFYING', 15000);
     const candidate = f.w.deployments.list(a.ticket.id)[0]!;
+    const state = JSON.parse(
+      await readFile(join(candidate.artifactPath, 'static-publication.json'), 'utf8'),
+    );
+    expect(state.compatibility.map((f: { path: string }) => f.path)).toEqual([
+      'assets/app-' + a.deployment.id + '.js',
+    ]);
     expect(await f.marker()).toBe(candidate.id);
     const job = f.w.snapshot(f.project.id).jobs.find((j) => j.targetId === action.id)!;
     await f.w.scheduler.interrupt(f.project.id, job.id);

@@ -665,3 +665,65 @@ it('only supersedes failures on a later passing rerun of the same batch command'
   }
   expect(batchChecks(report, ['other']).outcome).toBe('FAILED');
 });
+
+it('interrupts runaway output, preserves edits and repairs only the report in a fresh read-only turn', async () => {
+  const f = await fixture();
+  try {
+    let interrupts = 0;
+    const script = await scripted(f, async (o, n, finish) => {
+      if (!n) {
+        await writeFile(join(o.cwd, 'preserved.txt'), 'unchanged');
+        o.onEvent({
+          method: 'item/completed',
+          params: { item: { type: 'commandExecution', command: 'browser check', exitCode: 0 } },
+        });
+        o.onEvent({
+          method: 'item/agentMessage/delta',
+          params: { itemId: 'final', delta: '{"summary":"broken' },
+        });
+        for (let i = 0; i < 5000; i++)
+          o.onEvent({
+            method: 'item/agentMessage/delta',
+            params: { itemId: 'final', delta: '                    \n\n' },
+          });
+        expect(o.discardOutput?.()).toBe(true);
+        return { ...finish({}), status: 'interrupted', text: '' };
+      }
+      expect(o.threadId).toBeUndefined();
+      expect(o.sandbox).toBe('read-only');
+      expect(o.networkAccess).toBe(false);
+      expect(o.tools).toEqual([]);
+      expect(o.prompt).toContain('仅补齐简短报告');
+      expect(o.prompt).toContain('browser check');
+      expect(o.prompt).toContain('broken');
+      expect(await readFile(join(o.cwd, 'preserved.txt'), 'utf8')).toBe('unchanged');
+      return finish(completed);
+    });
+    script.runtime.interrupt = async () => {
+      interrupts++;
+    };
+    const t = create(f);
+    await until(() => f.w.tasks.ticket(t.id).status === 'REVIEW');
+    const rows = history(f, t.id);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].output.length).toBeLessThan(1500);
+    expect(rows[1].resumeContext?.reportOnly).toBe(true);
+    expect(interrupts).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+it('does not loop or deliver when the repair also fails', async () => {
+  const f = await fixture();
+  try {
+    const script = await scripted(f, async (_o, _n, finish) => ({
+      ...finish({}),
+      text: 'bad'.repeat(30000),
+    }));
+    const t = create(f);
+    await until(() => f.w.tasks.ticket(t.id).status === 'FAILED');
+    expect(script.count()).toBe(2);
+  } finally {
+    await f.close();
+  }
+});

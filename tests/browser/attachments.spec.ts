@@ -53,7 +53,31 @@ test('attaches material to a new Ticket, its discussion, and Assistant messages'
     await page.goto(project + '/assistant');
     await page.getByLabel('选择附件文件').setInputFiles(image);
     await expect(page.getByLabel('发送给 Assistant')).toHaveValue(/!\[reference.png\]\(/);
+    const composer = page.getByLabel('发送给 Assistant');
+    const imageLink = await composer.inputValue();
+    await composer.fill(
+      [
+        imageLink,
+        imageLink.replace('reference.png]', '二号.png]'),
+        imageLink.replace('reference.png]', '三号.png]'),
+      ].join('\n\n'),
+    );
     await page.getByRole('button', { name: '发送消息', exact: true }).click();
+    const grid = page.locator('.chat-grid').first();
+    await expect(grid.locator('img')).toHaveCount(3);
+    await grid.getByRole('button', { name: '放大 二号.png' }).click();
+    const viewer = page.getByRole('dialog', { name: '查看图片' });
+    await expect(viewer).toContainText('2 / 3');
+    await page.keyboard.press('ArrowRight');
+    await expect(viewer).toContainText('三号.png');
+    await viewer.getByRole('button', { name: '下一张' }).click();
+    await expect(viewer).toContainText('1 / 3');
+    await expect(viewer.getByRole('link', { name: '下载原图' })).toHaveAttribute(
+      'href',
+      /download=1/,
+    );
+    await page.keyboard.press('Escape');
+    await expect(viewer).toHaveCount(0);
     await expect(page.getByRole('img', { name: 'reference.png', exact: true })).toBeVisible();
   } finally {
     await rm(root, { recursive: true, force: true });

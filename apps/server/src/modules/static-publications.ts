@@ -1,10 +1,12 @@
-import { basename } from 'node:path';
+import { constants } from 'node:fs';
+import { basename, resolve, dirname, isAbsolute } from 'node:path';
 import type { FileProgress } from './deployment-progress.js';
 import { eq } from 'drizzle-orm';
 import { deployments, projects, type Db } from '@workbench/database';
 import { requireValue } from '@workbench/core';
 import {
   readFile,
+  readdir,
   writeFile,
   mkdir,
   copyFile,
@@ -15,25 +17,39 @@ import {
   symlink,
   rm,
 } from 'node:fs/promises';
-import { resolve, dirname, isAbsolute } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
 type Deployment = typeof deployments.$inferSelect;
-export type StaticPublication = { repositoryPath: string; targetRelativePath: string };
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const hostSchema = z
-  .object({ repositoryPath: z.string(), targetRelativePath: z.string() })
+  .object({
+    repositoryPath: z.string(),
+    targetRelativePath: z.string(),
+    // Explicit enrollment of a reviewed collect + full rewrite recipe. Its hash
+    // covers the frozen config and scripts, never infer this from files.json.
+    fullInventoryConfigHash: sha256.optional(),
+  })
   .strict();
+export type StaticPublication = z.infer<typeof hostSchema>;
 const hostsSchema = z
   .object({ version: z.literal(1), projects: z.record(z.string(), hostSchema) })
   .strict();
 const inventorySchema = z.array(
   z.object({
     path: z.string(),
-    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    sha256,
     bytes: z.number().int().nonnegative(),
   }),
 );
+type Inventory = z.infer<typeof inventorySchema>;
+const publicationState = z.object({
+  target: z.string(),
+  previousTarget: z.string().nullable(),
+  inventoryHash: sha256.optional(),
+  compatibility: inventorySchema.optional(),
+});
+
 const absent = (e: NodeJS.ErrnoException) => {
   if (e.code === 'ENOENT') return null;
   throw e;
@@ -113,9 +129,27 @@ export class StaticPublications {
         : '/.workbench-deployment.json';
     return this.relative(this.site(d), path.replace(/^\//, ''));
   }
+  private async regular(file: string) {
+    if (!(await lstat(file)).isFile() || (await realpath(file)) !== file)
+      throw new Error('静态产物包含符号链接或非普通文件');
+    return file;
+  }
+  private async state(d: Deployment) {
+    const file = resolve(d.artifactPath, 'static-publication.json');
+    if (!(await lstat(file).catch(absent))) return null;
+    const state = publicationState.parse(
+      JSON.parse(await readFile(await this.regular(file), 'utf8')),
+    );
+    if (state.target !== this.site(d)) throw Error('静态发布目录与部署记录不符');
+    if (this.pinned(d) && (!state.inventoryHash || !state.compatibility))
+      throw Error('静态发布清单校验信息缺失');
+    return state;
+  }
   private async verifyMarker(site: string, d: Deployment) {
     const path = this.markerPath(d).slice(this.site(d).length + 1);
-    const marker = JSON.parse(await readFile(this.relative(site, path), 'utf8'));
+    const marker = JSON.parse(
+      await readFile(await this.regular(this.relative(site, path)), 'utf8'),
+    );
     if (
       marker.deploymentId !== d.id ||
       marker.projectId !== d.projectId ||
@@ -124,45 +158,103 @@ export class StaticPublications {
     )
       throw new Error('静态发布目录的版本归属不一致');
   }
+  private async inventory(d: Deployment) {
+    const raw = await readFile(await this.regular(resolve(d.artifactPath, 'files.json')));
+    const items = inventorySchema.parse(JSON.parse(raw.toString('utf8')));
+    const paths = new Set<string>();
+    const marker = this.markerPath(d).slice(this.site(d).length + 1);
+    for (const { path } of items) {
+      if (
+        !path ||
+        /^[a-z]:/i.test(path) ||
+        /[\\\0]/.test(path) ||
+        path.split('/').some((part) => !part || part === '.' || part === '..') ||
+        paths.has(path) ||
+        path === marker ||
+        path.startsWith(marker + '/') ||
+        marker.startsWith(path + '/')
+      )
+        throw Error('静态清单路径无效、重复或占用版本标识：' + path);
+      paths.add(path);
+    }
+    if (!paths.size) throw Error('静态发布清单为空');
+    for (const path of paths) {
+      for (let slash = path.indexOf('/'); slash >= 0; slash = path.indexOf('/', slash + 1))
+        if (paths.has(path.slice(0, slash))) throw Error('静态清单文件与目录冲突：' + path);
+    }
+    return { items, paths, hash: digest(raw) };
+  }
+  private pinned(d: Deployment) {
+    const pin = d.executionContract?.staticPublication?.fullInventoryConfigHash;
+    return !!pin && pin === d.configHash;
+  }
+  private async fullRewrite(d: Deployment) {
+    if (!this.pinned(d)) return false;
+    const scripts = z.array(z.string()).parse(d.config?.scripts ?? []);
+    const scriptHashes: Record<string, string> = Object.create(null);
+    for (const path of scripts) {
+      const file = this.relative(resolve(d.artifactPath, 'scripts'), path);
+      scriptHashes[path] = digest(await readFile(await this.regular(file)));
+    }
+    if (digest(Buffer.from(JSON.stringify({ config: d.config, scriptHashes }))) !== d.configHash)
+      throw Error('完整发布配方或冻结脚本校验失败');
+    return true;
+  }
+  // Check the exact set without reading payloads twice. activate verifies every
+  // published byte against the inventory pinned before the publisher ran.
+  private async checkTree(d: Deployment, paths: Set<string>) {
+    if (!paths.has('index.html')) throw Error('完整发布清单缺少 index.html');
+    const root = resolve(d.artifactPath, 'site');
+    if ((await realpath(root)) !== root) throw Error('静态产物目录不能经过符号链接');
+    const pending = [''];
+    let count = 0;
+    while (pending.length) {
+      const prefix = pending.pop()!;
+      for (const entry of await readdir(resolve(root, prefix), { withFileTypes: true })) {
+        const path = prefix + entry.name;
+        if (entry.isDirectory()) pending.push(path + '/');
+        else if (entry.isFile() && paths.has(path)) count++;
+        else throw Error('静态产物不在完整清单内或类型不安全：' + path);
+      }
+    }
+    if (count !== paths.size) throw Error('完整清单包含不存在的静态产物');
+  }
+  private async ensureParent(root: string, parent: string, checked: Set<string>) {
+    if (parent === root || checked.has(parent)) return;
+    if (!parent.startsWith(root + '/')) throw Error('无效的静态发布目录');
+    await this.ensureParent(root, dirname(parent), checked);
+    const existing = await lstat(parent).catch(absent);
+    if (!existing) await mkdir(parent);
+    else if (!existing.isDirectory()) throw Error('静态发布目录不能经过符号链接或普通文件');
+    checked.add(parent);
+  }
   private async copyInventory(
-    d: Deployment,
+    items: Inventory,
     source: string,
     target: string,
     missingOnly = false,
     track?: Track,
   ) {
-    const inventory = inventorySchema.parse(
-      JSON.parse(await readFile(resolve(d.artifactPath, 'files.json'), 'utf8')),
-    );
     let completed = 0;
-    for (const item of inventory) {
+    const directories = new Set<string>();
+    for (const item of items) {
       const destination = this.relative(target, item.path);
-      const existing = missingOnly ? await lstat(destination).catch(absent) : null;
-      if (existing) {
-        if (!existing.isFile() || (await realpath(destination)) !== destination)
-          throw new Error('静态发布兼容资源不能经过符号链接');
+      if (missingOnly && (await lstat(destination).catch(absent))) {
+        await this.regular(destination);
         continue;
       }
-      const file = this.relative(source, item.path);
-      if (!(await lstat(file)).isFile() || (await realpath(file)) !== file)
-        throw new Error('静态产物包含符号链接或非普通文件');
-      const bytes = await readFile(file);
+      const bytes = await readFile(await this.regular(this.relative(source, item.path)));
       if (bytes.length !== item.bytes || digest(bytes) !== item.sha256)
         throw new Error(`静态产物校验失败：${item.path}`);
-      await mkdir(dirname(destination), { recursive: true });
-      await writeFile(destination, bytes);
-      track?.({ label: '准备兼容资源', completed: ++completed, total: inventory.length });
+      await this.ensureParent(target, dirname(destination), directories);
+      await writeFile(destination, bytes, { flag: 'wx' });
+      track?.({ label: '准备兼容资源', completed: ++completed, total: items.length });
     }
   }
-  private async verifyInventory(d: Deployment, site: string, track?: Track) {
-    const inventory = inventorySchema.parse(
-      JSON.parse(await readFile(resolve(d.artifactPath, 'files.json'), 'utf8')),
-    );
+  private async verifyInventory(inventory: Inventory, site: string, track?: Track) {
     let completed = 0;
     for (const item of inventory) {
-      const file = this.relative(site, item.path);
-      if (!(await lstat(file)).isFile() || (await realpath(file)) !== file)
-        throw new Error('静态候选版本包含符号链接或非普通文件');
+      const file = await this.regular(this.relative(site, item.path));
       const bytes = await readFile(file);
       if (bytes.length !== item.bytes || digest(bytes) !== item.sha256)
         throw new Error(`静态候选版本尚未完整发布：${item.path}`);
@@ -194,7 +286,7 @@ export class StaticPublications {
       await rm(temporary, { force: true });
     }
   }
-  async register(projectId: string, targetRelativePath: string) {
+  async register(projectId: string, targetRelativePath: string, fullInventoryConfigHash?: string) {
     const project = requireValue(
       this.db.select().from(projects).where(eq(projects.id, projectId)).get(),
     );
@@ -205,6 +297,11 @@ export class StaticPublications {
     const target = this.relative(contract.repositoryPath, contract.targetRelativePath);
     if ((await realpath(target)) !== target) throw new Error('发布目标不能经过符号链接');
     const current = this.record(requireValue(project.currentDeploymentId, '当前已验证部署'));
+    if (
+      fullInventoryConfigHash !== undefined &&
+      sha256.parse(fullInventoryConfigHash) !== current.configHash
+    )
+      throw Error('完整清单声明必须绑定当前已审核的部署配方');
     const actual = await this.target(projectId);
     if (actual) await this.verifyMarker(actual, current);
     const entries = [current];
@@ -222,14 +319,23 @@ export class StaticPublications {
         throw new Error('静态托管需要可独立恢复的、已验证通过的产物');
       if (!(await lstat(this.site(d)).catch(absent))) {
         await this.ensureSite(d);
-        await this.copyInventory(d, resolve(d.artifactPath, 'site'), this.site(d));
+        await this.copyInventory(
+          (await this.inventory(d)).items,
+          resolve(d.artifactPath, 'site'),
+          this.site(d),
+        );
         await mkdir(dirname(this.markerPath(d)), { recursive: true });
         await copyFile(resolve(d.artifactPath, 'manifest.json'), this.markerPath(d));
       }
       await this.verifyMarker(this.site(d), d);
     }
     if (entries[1])
-      await this.copyInventory(entries[1], this.site(entries[1]), this.site(current), true);
+      await this.copyInventory(
+        (await this.inventory(entries[1])).items,
+        this.site(entries[1]),
+        this.site(current),
+        true,
+      );
     // Adopt without publishing a new version or changing its frozen recipe/hash.
     this.db.transaction((tx) => {
       for (const d of entries)
@@ -245,7 +351,9 @@ export class StaticPublications {
           .run();
     });
     const hosts = await this.hosts();
-    hosts.projects[projectId] = contract;
+    // Apply the capability only to future deployments. Existing publications
+    // have no preparation-time inventory pin and retain their old contract.
+    hosts.projects[projectId] = { ...contract, fullInventoryConfigHash };
     await mkdir(dirname(this.file()), { recursive: true });
     const temporary = this.file() + '.' + randomUUID();
     await writeFile(temporary, JSON.stringify(hosts, null, 2), { mode: 0o600 });
@@ -267,16 +375,39 @@ export class StaticPublications {
     if (!this.enabled(d)) return;
     await this.ensureSite(d);
     const previousTarget = await this.target(d.projectId);
+    if (previousTarget === this.site(d)) throw Error('不能覆盖正在服务的版本');
+    if ((await readdir(this.site(d))).length) {
+      // The scheduler only resumes a stopped pre-publication build. Discard
+      // that deployment's private partial copies, never an active publication.
+      if (!d.stopConfirmed || !d.recoveryAttempts || !['BUILDING', 'PREPARING'].includes(d.phase))
+        throw Error('静态候选目录已被占用，拒绝在已有版本上发布');
+      await rm(this.site(d), { recursive: true });
+      await this.ensureSite(d);
+    }
+    const next = (await this.fullRewrite(d)) ? await this.inventory(d) : undefined;
+    if (next) await this.checkTree(d, next.paths);
+    let compatibility: Inventory | undefined = next ? [] : undefined;
     if (d.previousDeploymentId) {
       if (!previousTarget) throw new Error('已登记的静态站点入口丢失，不能覆盖');
       const previous = this.record(d.previousDeploymentId);
+      if (previous.projectId !== d.projectId || previousTarget !== this.site(previous))
+        throw Error('静态站点入口与上一版本不符');
       await this.verifyMarker(previousTarget, previous);
-      // Copy only the previous version's inventory. Do not perpetually inherit
-      // older bundles which happen to remain in the old publication directory.
-      await this.copyInventory(previous, previousTarget, this.site(d), false, track);
+      // Only the preceding manifest is eligible, never its inherited extras.
+      const old = await this.inventory(previous);
+      const pin = (await this.state(previous))?.inventoryHash;
+      if ((this.pinned(previous) || pin) && pin !== old.hash) throw Error('上一版静态清单已变化');
+      // Path ownership, not digest equality, determines who writes a file.
+      compatibility = next ? old.items.filter((item) => !next.paths.has(item.path)) : undefined;
+      await this.copyInventory(
+        compatibility ?? old.items,
+        previousTarget,
+        this.site(d),
+        false,
+        track,
+      );
       await mkdir(dirname(this.markerPath(d)), { recursive: true });
-      const markerRelative = this.markerPath(d).slice(this.site(d).length + 1);
-      await copyFile(this.relative(previousTarget, markerRelative), this.markerPath(d));
+      await copyFile(this.markerPath(previous), this.markerPath(d), constants.COPYFILE_EXCL);
     } else if (previousTarget) {
       // A test publish may have been interrupted after the local switch.
       // Only a known, stopped, no-rollback candidate can be superseded.
@@ -297,39 +428,45 @@ export class StaticPublications {
         throw new Error('站点已有未登记版本，不能覆盖');
       await this.verifyMarker(previousTarget, previous);
     }
+    const statePath = resolve(d.artifactPath, 'static-publication.json');
+    const temporary = statePath + '.' + randomUUID();
     await writeFile(
-      resolve(d.artifactPath, 'static-publication.json'),
-      JSON.stringify({ previousTarget, target: this.site(d) }, null, 2),
+      temporary,
+      JSON.stringify(
+        { previousTarget, target: this.site(d), inventoryHash: next?.hash, compatibility },
+        null,
+        2,
+      ),
+      { flag: 'wx' },
     );
+    await rename(temporary, statePath);
   }
   async activate(d: Deployment, track?: Track) {
     if (!this.enabled(d)) return;
     await this.verifyMarker(this.site(d), d);
-    await this.verifyInventory(d, this.site(d), track);
-    const state = JSON.parse(
-      await readFile(resolve(d.artifactPath, 'static-publication.json'), 'utf8'),
-    );
+
+    const state = requireValue(await this.state(d), '静态发布记录');
+    const inventory = await this.inventory(d);
+    if (state.inventoryHash !== undefined && inventory.hash !== state.inventoryHash)
+      throw Error('静态发布清单在发布期间发生变化');
+    const extra = state.compatibility ?? [];
+    await this.verifyInventory([...inventory.items, ...extra], this.site(d), track);
     const actual = await this.target(d.projectId);
-    if (
-      state.target !== this.site(d) ||
-      (actual !== state.previousTarget && actual !== this.site(d))
-    )
+    if (actual !== state.previousTarget && actual !== this.site(d))
       throw new Error('静态站点入口在部署期间被其他操作修改');
     await this.switch(d.projectId, this.site(d));
   }
   async rollback(d: Deployment) {
     if (!this.enabled(d)) return;
-    const raw = await readFile(resolve(d.artifactPath, 'static-publication.json'), 'utf8').catch(
-      absent,
-    );
-    if (raw === null) return; // Nothing was switched before preparation failed.
-    const state = JSON.parse(raw);
+    const state = await this.state(d);
+    if (!state) return; // Nothing was switched before preparation failed.
     const actual = await this.target(d.projectId);
     if (actual === state.previousTarget) return;
-    if (actual !== this.site(d) || state.target !== this.site(d))
-      throw new Error('站点入口已变化，拒绝覆盖其他版本');
+    if (actual !== this.site(d)) throw new Error('站点入口已变化，拒绝覆盖其他版本');
     if (state.previousTarget !== null) {
       const previous = this.record(requireValue(d.previousDeploymentId));
+      if (previous.projectId !== d.projectId || state.previousTarget !== this.site(previous))
+        throw Error('回退目标与上一版本不符');
       await this.verifyMarker(state.previousTarget, previous);
     }
     await this.switch(d.projectId, state.previousTarget);

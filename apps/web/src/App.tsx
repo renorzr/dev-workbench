@@ -1,7 +1,9 @@
+import { Paged, usePagedRows, usePagination } from './Pagination';
 import Studio, { TicketStudio } from './Studio';
 import { Inbox, Wrench, Library } from 'lucide-react';
 import { JobProgress } from './JobProgress';
 import type { CleanupRecord } from '@workbench/shared';
+import { isReleaseRepair } from '@workbench/shared/release';
 import { ActionNumber, TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
 import { BatchPanel } from './BatchPanel';
 import { RegressionScope } from './RegressionScope';
@@ -757,6 +759,7 @@ function Dashboard({
 }) {
   const [query, setQuery] = useState('');
   const filtered = projects.filter((p) => p.name.toLowerCase().includes(query.toLowerCase()));
+  const pager = usePagedRows(filtered, '项目', query);
   return (
     <div className="dashboard">
       <div className="dashboard-heading">
@@ -807,48 +810,52 @@ function Dashboard({
         </div>
       </div>
       {filtered.length ? (
-        <div className="projects-grid">
-          {filtered.map((p) => (
-            <button
-              className="project-card"
-              key={p.id}
-              onClick={() => navigate(`/projects/${p.id}/assistant`)}
-            >
-              <div className="project-card-top">
-                <div className="project-icon">
-                  <Code2 size={23} />
+        <>
+          {' '}
+          <div ref={pager.start} className="projects-grid">
+            {pager.rows.map((p) => (
+              <button
+                className="project-card"
+                key={p.id}
+                onClick={() => navigate(`/projects/${p.id}/assistant`)}
+              >
+                <div className="project-card-top">
+                  <div className="project-icon">
+                    <Code2 size={23} />
+                  </div>
+                  <Badge
+                    status={
+                      p.status === 'ARCHIVED' ? p.status : (p.overview?.runtimeStatus ?? 'STOPPED')
+                    }
+                  />
                 </div>
-                <Badge
-                  status={
-                    p.status === 'ARCHIVED' ? p.status : (p.overview?.runtimeStatus ?? 'STOPPED')
-                  }
-                />
-              </div>
-              <h3>{p.name}</h3>
-              <p>{p.description || '打开项目，与 Assistant 开始对话。'}</p>
-              <code>{p.repositoryPath}</code>
-              <div className="project-overview">
-                <span>队列等待 {p.overview?.queueCount ?? 0}</span>
-                <span>
-                  {p.overview?.currentTask ??
-                    (p.overview?.recentResult
-                      ? `最近：${labels[p.overview.recentResult] ?? p.overview.recentResult}`
-                      : '暂无执行')}
-                </span>
-              </div>
-              <div className="project-card-bottom">
-                <span>
-                  <GitBranch size={14} />
-                  {p.defaultBranch}
-                </span>
-                <span>
-                  进入工作空间
-                  <ChevronRight size={14} />
-                </span>
-              </div>
-            </button>
-          ))}
-        </div>
+                <h3>{p.name}</h3>
+                <p>{p.description || '打开项目，与 Assistant 开始对话。'}</p>
+                <code>{p.repositoryPath}</code>
+                <div className="project-overview">
+                  <span>队列等待 {p.overview?.queueCount ?? 0}</span>
+                  <span>
+                    {p.overview?.currentTask ??
+                      (p.overview?.recentResult
+                        ? `最近：${labels[p.overview.recentResult] ?? p.overview.recentResult}`
+                        : '暂无执行')}
+                  </span>
+                </div>
+                <div className="project-card-bottom">
+                  <span>
+                    <GitBranch size={14} />
+                    {p.defaultBranch}
+                  </span>
+                  <span>
+                    进入工作空间
+                    <ChevronRight size={14} />
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+          {pager.controls}
+        </>
       ) : (
         <div className="onboarding">
           <div className="onboarding-symbol">
@@ -1726,6 +1733,19 @@ function TicketsPanel({
     [query, setQuery] = useState('');
   const deploymentReview = useDeploymentReview(snapshot.project);
   const ticket = snapshot.tickets.find((t) => t.id === selectedId);
+  const filtered = snapshot.tickets.filter(
+    (t) =>
+      (filter === 'ALL' ||
+        (filter === 'ATTENTION' && ['AWAITING_APPROVAL', 'BLOCKED', 'REVIEW'].includes(t.status)) ||
+        t.status === filter) &&
+      t.title.toLowerCase().includes(query.toLowerCase()),
+  );
+  const pager = usePagedRows(
+    filtered,
+    'Ticket',
+    JSON.stringify([snapshot.project.id, filter, query]),
+    20,
+  );
   if (ticket)
     return (
       <TicketDetail
@@ -1736,13 +1756,6 @@ function TicketsPanel({
         back={() => navigate()}
       />
     );
-  const filtered = snapshot.tickets.filter(
-    (t) =>
-      (filter === 'ALL' ||
-        (filter === 'ATTENTION' && ['AWAITING_APPROVAL', 'BLOCKED', 'REVIEW'].includes(t.status)) ||
-        t.status === filter) &&
-      t.title.toLowerCase().includes(query.toLowerCase()),
-  );
   return (
     <section className="full-panel">
       <div className="section-heading">
@@ -1793,54 +1806,58 @@ function TicketsPanel({
         </div>
       </div>
       {filtered.length ? (
-        <div className="ticket-list">
-          <div className="list-table-head">
-            <span>任务</span>
-            <span>状态</span>
-            <span>执行授权</span>
-            <span>创建时间</span>
-          </div>
-          {filtered.map((t) => (
-            <div key={t.id} className="ticket-row ticket-clickable">
-              <button
-                type="button"
-                className="ticket-open-hit-area"
-                aria-label={`打开 ${ticketNumber(t.id)} ${t.title}`}
-                onClick={() => navigate(t.id)}
-              />
-              <div>
-                <TicketIcon size={17} />
-                <span>
-                  <strong>{t.title}</strong>
-                  <TicketNumber id={t.id} />
-                  {t.purpose === 'INTERACTION' && <small className="muted"> · 执行交互</small>}
-                </span>
-              </div>
-              <div className="ticket-status-badges">
-                <Badge status={t.status} />
-                <DeploymentStateBadge
-                  review={deploymentReview}
-                  ticketId={t.id}
-                  resultId={t.currentResultId}
-                />
-              </div>
-              <span className="authorization">
-                {t.executionAuthorization === 'AUTHORIZED' ? (
-                  <>
-                    <ShieldCheck size={14} />
-                    已授权
-                  </>
-                ) : (
-                  <>
-                    <Clock3 size={14} />
-                    等待授权
-                  </>
-                )}
-              </span>
-              <time>{formatDate(t.createdAt)}</time>
+        <>
+          {' '}
+          <div ref={pager.start} className="ticket-list">
+            <div className="list-table-head">
+              <span>任务</span>
+              <span>状态</span>
+              <span>执行授权</span>
+              <span>创建时间</span>
             </div>
-          ))}
-        </div>
+            {pager.rows.map((t) => (
+              <div key={t.id} className="ticket-row ticket-clickable">
+                <button
+                  type="button"
+                  className="ticket-open-hit-area"
+                  aria-label={`打开 ${ticketNumber(t.id)} ${t.title}`}
+                  onClick={() => navigate(t.id)}
+                />
+                <div>
+                  <TicketIcon size={17} />
+                  <span>
+                    <strong>{t.title}</strong>
+                    <TicketNumber id={t.id} />
+                    {t.purpose === 'INTERACTION' && <small className="muted"> · 执行交互</small>}
+                  </span>
+                </div>
+                <div className="ticket-status-badges">
+                  <Badge status={t.status} />
+                  <DeploymentStateBadge
+                    review={deploymentReview}
+                    ticketId={t.id}
+                    resultId={t.currentResultId}
+                  />
+                </div>
+                <span className="authorization">
+                  {t.executionAuthorization === 'AUTHORIZED' ? (
+                    <>
+                      <ShieldCheck size={14} />
+                      已授权
+                    </>
+                  ) : (
+                    <>
+                      <Clock3 size={14} />
+                      等待授权
+                    </>
+                  )}
+                </span>
+                <time>{formatDate(t.createdAt)}</time>
+              </div>
+            ))}
+          </div>
+          {pager.controls}
+        </>
       ) : (
         <Empty icon={TicketIcon} title="还没有符合条件的 Ticket">
           在聊天中提出研发需求，或直接创建一个 Ticket。
@@ -2431,6 +2448,19 @@ function TicketDetail({
           )}
         </div>
         <aside className="issue-sidebar" aria-label="Ticket 信息">
+          {['REVIEW', 'DONE'].includes(ticket.status) &&
+            isReleaseRepair(ticket.title + ' ' + ticket.description) && (
+              <section className="release-handoff">
+                <h3>远端发布验证</h3>
+                <p>
+                  验收会合入本地默认分支，不会自动推送。合入后请在
+                  <a className="text-link" href={`/projects/${snapshot.project.id}/code`}>
+                    代码页
+                  </a>
+                  核对待推送提交。推送后检查对应的发布任务、线上版本和受影响资源。
+                </p>
+              </section>
+            )}
           <DeploymentPanel
             project={snapshot.project}
             ticket={ticket}
@@ -2782,7 +2812,15 @@ function Timeline({ events, runs }: { events: Snapshot['events']; runs: Run[] })
     </div>
   );
 }
-function RunList({ runs, jobs }: { runs: Run[]; jobs: Job[] }) {
+function RunList({
+  runs,
+  jobs,
+  newestFirst = false,
+}: {
+  runs: Run[];
+  jobs: Job[];
+  newestFirst?: boolean;
+}) {
   const deploying = new Set(
     jobs.filter((j) => j.deployment?.status === 'RUNNING').map((j) => j.deployment!.runId),
   );
@@ -2792,7 +2830,7 @@ function RunList({ runs, jobs }: { runs: Run[]; jobs: Job[] }) {
   const latestDeveloper = chronologicalRuns.findLast((run) => run.role === 'DEVELOPER');
   return chronologicalRuns.length ? (
     <div className="run-list">
-      {chronologicalRuns.map((r) => (
+      {(newestFirst ? runs : chronologicalRuns).map((r) => (
         <div className="run-card" key={r.id}>
           <div className="run-heading">
             <div>
@@ -3307,6 +3345,7 @@ function ActionsPanel({
   navigate: (id?: string) => void;
   create: () => void;
 }) {
+  const pager = usePagedRows(snapshot.actions, 'Action', snapshot.project.id, 20);
   const action = snapshot.actions.find((a) => a.id === selectedId),
     [tab, setTab] = useState('execution'),
     [diff, setDiff] = useState('');
@@ -3441,38 +3480,44 @@ function ActionsPanel({
         </button>
       </div>
       {snapshot.actions.length ? (
-        <div className="action-list">
-          {snapshot.actions.map((a) => (
-            <div key={a.id} className="action-row ticket-clickable">
-              <div className="role-icon">
-                <Zap size={18} />
+        <>
+          {' '}
+          <div ref={pager.start} className="action-list">
+            {pager.rows.map((a) => (
+              <div key={a.id} className="action-row ticket-clickable">
+                <div className="role-icon">
+                  <Zap size={18} />
+                </div>
+                <div>
+                  <strong>{a.description}</strong>
+                  <small>
+                    <ActionNumber id={a.id} />
+                    <span>{a.executionMode}</span>
+                    <span>{time(a.createdAt)}</span>
+                    {a.status === 'RUNNING' && (
+                      <JobProgress
+                        compact
+                        job={snapshot.jobs.find(
+                          (j) => j.targetId === a.id && j.status === 'RUNNING',
+                        )}
+                        action={a}
+                      />
+                    )}
+                  </small>
+                </div>
+                <Badge status={a.status} />
+                <ChevronRight size={15} />
+                <button
+                  type="button"
+                  className="ticket-open-hit-area"
+                  aria-label={`打开 A-${short(a.id)} ${a.description}`}
+                  onClick={() => navigate(a.id)}
+                />
               </div>
-              <div>
-                <strong>{a.description}</strong>
-                <small>
-                  <ActionNumber id={a.id} />
-                  <span>{a.executionMode}</span>
-                  <span>{time(a.createdAt)}</span>
-                  {a.status === 'RUNNING' && (
-                    <JobProgress
-                      compact
-                      job={snapshot.jobs.find((j) => j.targetId === a.id && j.status === 'RUNNING')}
-                      action={a}
-                    />
-                  )}
-                </small>
-              </div>
-              <Badge status={a.status} />
-              <ChevronRight size={15} />
-              <button
-                type="button"
-                className="ticket-open-hit-area"
-                aria-label={`打开 A-${short(a.id)} ${a.description}`}
-                onClick={() => navigate(a.id)}
-              />
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+          {pager.controls}
+        </>
       ) : (
         <Empty icon={Zap} title="让日常维护，也轻松一点">
           在这里创建测试、配置修改或一次性调查。
@@ -3513,7 +3558,7 @@ function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execut
     { title: '当前执行', statuses: ['RUNNING', 'CLAIMED', 'INTERRUPTING'] },
     { title: '等待队列', statuses: ['PENDING'] },
     { title: '暂停与受阻', statuses: ['PAUSED', 'BLOCKED', 'FAILED'] },
-    { title: '执行历史', statuses: ['COMPLETED', 'CANCELLED'] },
+    { title: '执行历史', history: true, statuses: ['COMPLETED', 'CANCELLED'] },
   ];
   const target = (j: Job) =>
     j.jobType === 'TICKET'
@@ -3528,80 +3573,96 @@ function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execut
         </div>
         <span className="subtle-tag">
           <ShieldCheck size={13} />
-          项目内写入串行
+          {snapshot.project.developerMode === 'DOCKER'
+            ? 'Docker · 最多 ' +
+              (snapshot.project.deploymentMode === 'AUTO' && !snapshot.project.reviewBatchSize
+                ? 1
+                : snapshot.project.parallelTickets) +
+              ' 个 Ticket 并行'
+            : '项目内写入串行'}
         </span>
       </div>
-      {groups.map((group) => (
-        <div className="queue-group" key={group.title}>
-          <h3>
-            {group.title}
-            <span>{snapshot.jobs.filter((j) => group.statuses.includes(j.status)).length}</span>
-          </h3>
-          {snapshot.jobs
-            .filter((j) => group.statuses.includes(j.status))
-            .map((job) => (
-              <div className="queue-card" key={job.id}>
-                <div className="queue-title">
-                  <span className="role-icon">
-                    {job.jobType === 'TICKET' ? <TicketIcon size={18} /> : <Zap size={18} />}
-                  </span>
-                  <div>
-                    <strong>{target(job)}</strong>
-                    {job.status === 'PENDING' &&
-                      snapshot.dependencyStates?.[job.targetId]?.ready === false && (
-                        <p className="draft-note">
-                          等待依赖：{snapshot.dependencyStates[job.targetId]!.reasons.join('；')}
-                        </p>
+      {groups.map((group) => {
+        const items = snapshot.jobs.filter((j) => group.statuses.includes(j.status));
+        if (group.history)
+          items.sort((a, b) => (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt));
+        return (
+          <div className="queue-group" key={group.title}>
+            <h3>
+              {group.title}
+              <span>{items.length}</span>
+            </h3>
+            <Paged items={items} scope={snapshot.project.id} label={group.title}>
+              {(rows) =>
+                rows.map((job) => (
+                  <div className="queue-card" key={job.id}>
+                    <div className="queue-title">
+                      <span className="role-icon">
+                        {job.jobType === 'TICKET' ? <TicketIcon size={18} /> : <Zap size={18} />}
+                      </span>
+                      <div>
+                        <strong>{target(job)}</strong>
+                        {job.status === 'PENDING' &&
+                          snapshot.dependencyStates?.[job.targetId]?.ready === false && (
+                            <p className="draft-note">
+                              等待依赖：
+                              {snapshot.dependencyStates[job.targetId]!.reasons.join('；')}
+                            </p>
+                          )}
+                        {job.jobType === 'TICKET' ? (
+                          <TicketNumber id={job.targetId} />
+                        ) : (
+                          <ActionNumber id={job.targetId} />
+                        )}
+                      </div>
+                      {job.status === 'PENDING' && (
+                        <label className="priority-select">
+                          优先级
+                          <select
+                            aria-label={`优先级 ${short(job.id)}`}
+                            value={job.priority}
+                            onChange={(e) =>
+                              void execute(() =>
+                                api(
+                                  `/api/projects/${snapshot.project.id}/jobs/${job.id}`,
+                                  'PATCH',
+                                  {
+                                    priority: Number(e.target.value),
+                                  },
+                                ),
+                              )
+                            }
+                          >
+                            {[
+                              [10, '低'],
+                              [50, '普通'],
+                              [80, '高'],
+                              [100, '紧急'],
+                            ].map(([n, label]) => (
+                              <option key={n} value={n}>
+                                {label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
                       )}
-                    {job.jobType === 'TICKET' ? (
-                      <TicketNumber id={job.targetId} />
-                    ) : (
-                      <ActionNumber id={job.targetId} />
+                    </div>
+                    <QueueJobTime job={job} />
+                    {['RUNNING', 'INTERRUPTING'].includes(job.status) && (
+                      <JobProgress
+                        job={job}
+                        action={snapshot.actions.find((a) => a.id === job.targetId)}
+                      />
                     )}
+                    <JobControls job={job} projectId={snapshot.project.id} execute={execute} />
                   </div>
-                  {job.status === 'PENDING' && (
-                    <label className="priority-select">
-                      优先级
-                      <select
-                        aria-label={`优先级 ${short(job.id)}`}
-                        value={job.priority}
-                        onChange={(e) =>
-                          void execute(() =>
-                            api(`/api/projects/${snapshot.project.id}/jobs/${job.id}`, 'PATCH', {
-                              priority: Number(e.target.value),
-                            }),
-                          )
-                        }
-                      >
-                        {[
-                          [10, '低'],
-                          [50, '普通'],
-                          [80, '高'],
-                          [100, '紧急'],
-                        ].map(([n, label]) => (
-                          <option key={n} value={n}>
-                            {label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                </div>
-                <QueueJobTime job={job} />
-                {['RUNNING', 'INTERRUPTING'].includes(job.status) && (
-                  <JobProgress
-                    job={job}
-                    action={snapshot.actions.find((a) => a.id === job.targetId)}
-                  />
-                )}
-                <JobControls job={job} projectId={snapshot.project.id} execute={execute} />
-              </div>
-            ))}
-          {!snapshot.jobs.some((j) => group.statuses.includes(j.status)) && (
-            <div className="queue-empty">暂无任务</div>
-          )}
-        </div>
-      ))}
+                ))
+              }
+            </Paged>
+            {!items.length && <div className="queue-empty">暂无任务</div>}
+          </div>
+        );
+      })}
       {snapshot.locks.length > 0 && (
         <div className="locks-box">
           <h3>
@@ -3619,6 +3680,50 @@ function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execut
         </div>
       )}
     </section>
+  );
+}
+function ProjectRuns({ snapshot }: { snapshot: Snapshot }) {
+  const { offset, size, controls, start } = usePagination(
+    snapshot.runCount ?? snapshot.runs.length,
+    'Agent Runs',
+  );
+  const local =
+    offset + size <= snapshot.runs.length ||
+    snapshot.runs.length === (snapshot.runCount ?? snapshot.runs.length);
+  const path = local
+    ? ''
+    : '/api/projects/' + snapshot.project.id + '/runs?offset=' + offset + '&size=' + size;
+  const key = path + '#' + snapshot.runCount;
+  const [result, setResult] = useState<{ key: string; runs?: Run[]; error?: string }>();
+  useEffect(() => {
+    if (!path) return;
+    const controller = new AbortController();
+    void api<Run[]>(path, 'GET', undefined, { signal: controller.signal }).then(
+      (runs) => {
+        if (!controller.signal.aborted) setResult({ key, runs });
+      },
+      (err) => {
+        if (!controller.signal.aborted) setResult({ key, error: String(err) });
+      },
+    );
+    return () => controller.abort();
+  }, [path, key]);
+  const rows = local
+    ? snapshot.runs.slice(offset, offset + size)
+    : result?.key === key
+      ? result.runs
+      : undefined;
+  return (
+    <div ref={start}>
+      {controls}
+      {rows ? (
+        <RunList jobs={snapshot.jobs} runs={rows} newestFirst />
+      ) : result?.key === key && result.error ? (
+        <p role="alert">{result.error}</p>
+      ) : (
+        <p>正在加载执行记录…</p>
+      )}
+    </div>
   );
 }
 function AgentsPanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execute }) {
@@ -3690,7 +3795,7 @@ function AgentsPanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execu
         {snapshot.runtime.error && <p className="inline-error">{snapshot.runtime.error}</p>}
       </div>
       <h3 className="section-subtitle">最近 Agent Runs</h3>
-      <RunList jobs={snapshot.jobs} runs={snapshot.runs.slice(0, 10)} />
+      <ProjectRuns snapshot={snapshot} key={snapshot.project.id} />
     </section>
   );
 }
@@ -3760,6 +3865,11 @@ function Settings({ snapshot, execute }: { snapshot: Snapshot; execute: Execute 
     [sandbox, setSandbox] = useState(snapshot.runtime.sandboxMode),
     [name, setName] = useState(snapshot.project.name),
     [description, setDescription] = useState(snapshot.project.description),
+    [developerMode, setDeveloperMode] = useState(snapshot.project.developerMode ?? 'NATIVE'),
+    [developerImage, setDeveloperImage] = useState(
+      snapshot.project.developerImage ?? 'dev-workbench/developer:1',
+    ),
+    [parallelTickets, setParallelTickets] = useState(snapshot.project.parallelTickets ?? 3),
     [reviewBatchSize, setReviewBatchSize] = useState(snapshot.project.reviewBatchSize ?? 3),
     [deploymentMode, setDeploymentMode] = useState(snapshot.project.deploymentMode),
     [deploymentConfigPath, setDeploymentConfigPath] = useState(
@@ -3801,6 +3911,68 @@ function Settings({ snapshot, execute }: { snapshot: Snapshot; execute: Execute 
           <input readOnly value={snapshot.project.repositoryPath} />
         </label>
         <button className="button">保存项目信息</button>
+      </form>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void execute(
+            () =>
+              api(`/api/projects/${snapshot.project.id}`, 'PATCH', {
+                developerMode,
+                developerImage,
+                parallelTickets,
+              }),
+            '开发环境已保存',
+          );
+        }}
+      >
+        <h3>Ticket 开发环境</h3>
+        <label>
+          运行方式
+          <select
+            value={developerMode}
+            onChange={(e) => setDeveloperMode(e.target.value as 'NATIVE' | 'DOCKER')}
+          >
+            <option value="NATIVE">Native · 本机串行</option>
+            <option value="DOCKER">Docker · 独立容器</option>
+          </select>
+        </label>
+        {developerMode === 'DOCKER' && (
+          <>
+            <label>
+              开发镜像
+              <input
+                required
+                maxLength={200}
+                value={developerImage}
+                onChange={(e) => setDeveloperImage(e.target.value)}
+              />
+            </label>
+            <p>
+              填写本机镜像名，或填 Dockerfile 从项目的 .workbench/Dockerfile
+              构建。仅使用可信镜像和项目，容器内 Codex 将获得当前账户的访问令牌。
+            </p>
+            <label>
+              并行 Ticket 上限
+              <select
+                value={parallelTickets}
+                onChange={(e) => setParallelTickets(Number(e.target.value))}
+              >
+                {[1, 2, 3].map((n) => (
+                  <option key={n}>{n}</option>
+                ))}
+              </select>
+            </label>
+            {deploymentMode === 'AUTO' && !reviewBatchSize && (
+              <p>当前按单票自动部署，实际并行上限为 1。开启批量验收后可并行开发。</p>
+            )}
+            <p>
+              工作台最多同时运行 3 个开发容器。每个容器 2 GiB / 1.5 CPU，重型任务共享一个 7 GiB / 3
+              CPU 名额。集成与部署仍在本机串行执行。
+            </p>
+          </>
+        )}
+        <button className="button">保存开发环境</button>
       </form>
       <form
         onSubmit={(e) => {

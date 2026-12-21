@@ -74,6 +74,8 @@ export interface RunOptions {
   onThread: (threadId: string) => void;
   onTurn: (turnId: string) => void;
   onEvent: (event: RuntimeEvent) => void;
+  reportOnly?: boolean;
+  discardOutput?: () => boolean;
   onRequest: (request: RuntimeRequest) => Promise<unknown>;
 }
 export interface TurnResult {
@@ -92,6 +94,7 @@ export interface Runtime {
   start(): Promise<void>;
   stop(): Promise<void>;
   run(options: RunOptions): Promise<TurnResult>;
+  steer?(threadId: string, turnId: string, text: string): Promise<void>;
   interrupt(threadId: string, turnId: string): Promise<void>;
   terminateBackgroundProcess?(threadId: string, processId: string): Promise<boolean>;
   backgroundProcesses(threadId: string): Promise<unknown[]>;
@@ -162,6 +165,7 @@ export class CodexRuntime implements Runtime {
     string,
     { resolve: (v: RpcParams) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
   >();
+  private interrupting = new Map<string, () => void>();
   private listeners = new Set<(event: RuntimeEvent) => void>();
   private handlers = new Map<string, (request: RuntimeRequest) => Promise<unknown>>();
   private sequence = 0;
@@ -177,6 +181,7 @@ export class CodexRuntime implements Runtime {
       binary?: string;
       args?: string[];
       requestTimeout?: number;
+      refreshAuth?: () => Promise<RpcParams>;
     },
   ) {}
   get pid() {
@@ -221,6 +226,10 @@ export class CodexRuntime implements Runtime {
         const threadId = event.params.threadId as string | undefined;
         const handler = threadId ? this.handlers.get(threadId) : undefined;
         try {
+          if (msg.method === 'account/chatgptAuthTokens/refresh' && this.options.refreshAuth) {
+            this.write({ id: msg.id, result: await this.options.refreshAuth() });
+            return;
+          }
           if (!handler) {
             this.write({
               id: msg.id,
@@ -296,11 +305,17 @@ export class CodexRuntime implements Runtime {
         if (this.options.logPath) void appendFile(this.options.logPath, chunk).catch(() => {});
       });
       const lines = createInterface({ input: proc.stdout });
-      lines.on('line', (line) => {
-        void this.receive(line).catch((error) =>
-          this.fail(error instanceof Error ? error : new Error(String(error))),
-        );
-      });
+      // Bound uninterrupted parsing so bursts cannot monopolize the event loop.
+      void (async () => {
+        let count = 0;
+        for await (const line of lines) {
+          // Tool requests can await human input. Keep processing RPC replies.
+          void this.receive(line).catch((error) =>
+            this.fail(error instanceof Error ? error : new Error(String(error))),
+          );
+          if (++count % 128 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      })().catch((error) => this.fail(error instanceof Error ? error : new Error(String(error))));
       if (proc.pid) this.identity = await processStart(proc.pid);
       await this.request(
         'initialize',
@@ -393,9 +408,21 @@ export class CodexRuntime implements Runtime {
             },
           }
         : {}),
+      ...(options.reportOnly
+        ? {
+            config: {
+              'features.shell_tool': false,
+              'features.unified_exec': false,
+              'features.code_mode': false,
+              'features.multi_agent': false,
+              web_search: 'disabled',
+            },
+          }
+        : {}),
       ...(options.model ? { model: options.model } : {}),
-      developerInstructions:
-        options.role === 'DEVELOPER' && sandbox !== 'read-only'
+      developerInstructions: options.reportOnly
+        ? '你只负责根据提供的证据整理执行报告。禁止使用工具或执行任何操作。'
+        : options.role === 'DEVELOPER' && sandbox !== 'read-only'
           ? '你是工作台 Developer。持续推进当前授权目标，主动排障和验证，直到交付或确有无法自行消除的障碍。不自动合并主分支。禁止自行创建子 Agent。'
           : '你是工作台只读 Agent。主动调查到取得可核验证据，遇到工具限制时尝试其他获准路径。可以调查代码，不可修改项目。联网仅用于任务所需的只读查询，禁止远端写操作或泄露凭证。排查 GitHub Actions 时优先用 gh，若日志缓存不可写或运行正在重试，用 gh api repos/{owner}/{repo}/actions/jobs/{job_id}/logs 读取对应任务日志。正式研发只能提议 Ticket 草稿，创建和授权须由用户点击界面选项。禁止自行创建子 Agent。',
     };
@@ -451,18 +478,26 @@ export class CodexRuntime implements Runtime {
     });
     // Attach a rejection handler before sending turn/start; process exit can arrive first.
     void completed.catch(() => {});
+    let draining = false;
+    let deadline: NodeJS.Timeout | undefined;
     const listener = (event: RuntimeEvent) => {
       if (event.method === 'runtime/exit') {
         fail(new RuntimeUnavailableError(String(event.params.message)));
         return;
       }
       if (event.params.threadId !== tid) return;
+      const eventTurn =
+        event.params.turnId ?? (event.params.turn as { id?: string } | undefined)?.id;
+      if (turnId && eventTurn && eventTurn !== turnId) return;
+      const discard = draining || options.discardOutput?.();
+      if (discard && event.method !== 'turn/completed') return;
       try {
-        options.onEvent(event);
+        if (!discard) options.onEvent(event);
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)));
         return;
       }
+      if (options.discardOutput?.() && event.method !== 'turn/completed') return;
       if (event.method === 'item/agentMessage/delta') text += String(event.params.delta ?? '');
       if (event.method === 'item/completed') {
         const item = event.params.item as
@@ -497,14 +532,30 @@ export class CodexRuntime implements Runtime {
         ...(options.outputSchema ? { outputSchema: options.outputSchema } : {}),
       });
       turnId = (result.turn as { id: string }).id;
+      this.interrupting.set(tid + '#' + turnId, () => {
+        if (draining) return;
+        draining = true;
+        deadline = setTimeout(() => fail(new Error('中断后 15 秒仍未收到本轮结束确认')), 15000);
+        deadline.unref();
+      });
       options.onTurn(turnId);
       return await completed;
     } finally {
+      clearTimeout(deadline);
+      this.interrupting.delete(tid + '#' + turnId);
       this.listeners.delete(listener);
       this.handlers.delete(tid);
     }
   }
+  async steer(threadId: string, turnId: string, text: string) {
+    await this.request(
+      'turn/steer',
+      { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] },
+      10000,
+    );
+  }
   async interrupt(threadId: string, turnId: string) {
+    this.interrupting.get(threadId + '#' + turnId)?.();
     await this.request('turn/interrupt', { threadId, turnId });
   }
   async terminateBackgroundProcess(threadId: string, processId: string) {

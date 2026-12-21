@@ -4279,30 +4279,39 @@ code.execution-command {
   max-width: 100%;
 }
 
-.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) {
+.issue-sidebar
+  > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies, .release-handoff) {
   margin: 0 0 10px;
   padding: 0 0 10px;
   font-size: 0.74rem;
   overflow-wrap: anywhere;
 }
 
-.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) .section-heading {
+.issue-sidebar
+  > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies, .release-handoff)
+  .section-heading {
   margin: 0 0 4px;
   flex-wrap: wrap;
   gap: 5px 8px;
 }
 
-.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) h3 {
+.issue-sidebar
+  > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies, .release-handoff)
+  h3 {
   margin: 0;
 }
 
-.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) p {
+.issue-sidebar
+  > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies, .release-handoff)
+  p {
   display: block;
   margin: 4px 0;
   line-height: 1.45;
 }
 
-.issue-sidebar > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies) .button {
+.issue-sidebar
+  > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies, .release-handoff)
+  .button {
   width: auto;
   max-width: 100%;
   min-height: 27px;
@@ -4314,7 +4323,7 @@ code.execution-command {
 }
 
 .issue-sidebar
-  > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies)
+  > :is(.deployment-panel, .ticket-acceptance, .ticket-dependencies, .release-handoff)
   details
   > summary {
   padding: 3px 0;
@@ -4462,4 +4471,151 @@ code.execution-command {
   display: block;
   margin-top: 6px;
   line-height: 1.6;
+}
+
+.chat-gallery {
+  container-type: inline-size;
+  margin-block: 12px;
+}
+.chat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.chat-gallery button {
+  color: inherit;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+.chat-grid button,
+.chat-single button {
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  cursor: zoom-in;
+}
+.chat-gallery button:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.chat-grid img {
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  object-fit: contain;
+}
+.chat-grid span {
+  display: block;
+  padding: 6px;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+.chat-single img {
+  max-height: 480px;
+  object-fit: contain;
+}
+@container (max-width: 500px) {
+  .chat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.chat-lightbox {
+  margin: auto;
+  background: var(--panel);
+  color: var(--text);
+  width: min(94vw, 1200px);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 0;
+}
+.chat-lightbox::backdrop {
+  background: #03060be6;
+}
+.chat-lightbox header,
+.chat-lightbox > div {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 12px;
+  white-space: nowrap;
+}
+.chat-lightbox strong {
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-lightbox button {
+  padding: 6px;
+}
+.chat-lightbox > div {
+  background: var(--bg);
+  gap: 0;
+}
+.markdown .chat-lightbox img {
+  width: 0;
+  flex: 1;
+  max-height: 74dvh;
+  object-fit: contain;
+}
+
+.pagination,
+.pagination > div,
+.pagination button {
+  display: flex;
+  align-items: center;
+}
+.pagination {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  margin: 14px 0;
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+}
+.pagination > div {
+  gap: 3px;
+}
+.pagination select,
+.pagination button {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #191e25;
+  color: var(--text);
+  height: 32px;
+  padding: 0 7px;
+  cursor: pointer;
+}
+.pagination button {
+  justify-content: center;
+  min-width: 32px;
+}
+.pagination button[aria-current],
+.pagination button:hover:enabled {
+  color: var(--accent);
+  border-color: #427663;
+  background: #1e352f;
+}
+.pagination button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+@media (max-width: 600px) {
+  .pagination {
+    justify-content: center;
+  }
+  .pagination > div {
+    width: 100%;
+    justify-content: center;
+    gap: 2px;
+  }
+  .pagination button {
+    min-width: 28px;
+    padding: 0 4px;
+    height: 36px;
+  }
 }

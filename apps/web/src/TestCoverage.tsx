@@ -21,6 +21,7 @@ export const scopeDescriptions: Record<TestScope, string> = {
 export function TestCoverageReport({ run }: { run: Run }) {
   const policy = run.resumeContext?.testPolicy as
     { scope?: TestScope; readOnly?: boolean; integration?: boolean } | undefined;
+  const estimate = run.resumeContext?.verificationEstimate;
   const raw = run.report?.coverage;
   const coverage =
     raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as TestCoverage) : undefined;
@@ -41,6 +42,7 @@ export function TestCoverageReport({ run }: { run: Run }) {
           {policy?.readOnly ? '只读调查' : requested ? `所选：${requested}` : '未记录所选范围'}
         </span>
       </div>
+      {typeof estimate === 'string' && <p>最近一次验证估算 · {estimate}</p>}
       {actual && <p>报告范围：{actual}</p>}
       {requested && !coverage && (
         <p className="muted">

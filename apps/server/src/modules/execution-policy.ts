@@ -28,9 +28,11 @@ export function executionResumeInstructions(
     'diagnosticRound',
     'automaticRecoveryAttempts',
     'testPolicy',
+    'verificationEstimate',
     'validationSnapshot',
     'userConfirmedChanged',
     'runtimeRecovery',
+    'resourceWarning',
     'maintenanceActionIds',
     'maintenanceSummary',
     'answerResumeQuestionId',
@@ -166,7 +168,7 @@ export function executionFileContext(options: {
 }
 // Shared by all turns, including chat investigations and resumed batch validation.
 export const verificationInstructions = `低内存验证规则（仅在任务已授权的检查范围内适用）：
-- 先核对变更、输入规模和可用内存。大型检查逐项串行，限制 worker 数，及时关闭浏览器、释放模型和缓存。优先复用同版本的有效产物，避免重复构建。不得缩减要求的覆盖范围或用抽样代替完整校验。
+- 先核对变更、输入规模和可用内存。验证按授权范围从最小可行检查开始，先估算成本，按证据扩测。大型检查逐项串行，限制 worker 数，及时关闭浏览器、释放模型和缓存。优先复用同版本的有效产物，避免重复构建。不得缩减要求的覆盖范围或用抽样代替完整校验。
 - 验证大文件字节一致性先比大小，再逐个流式计算 SHA-256 与可信基准比对，已有同版本清单哈希可直接作基准。Git 固定成果优先用 git hash-object --no-filters 与 git rev-parse <提交>:<路径> 比较 blob ID。哈希不替代格式、语义和运行行为检查。避免整批 readFile、execFileSync 缓冲大输出或无界 Promise.all。
 - 大对象先核对字段来源，按数据契约分层比较。运行时新增或派生字段（如地形高程）与对应来源单独核验，不直接忽略。已在内存的适量数据可用 node:util 的 isDeepStrictEqual 返回布尔值，超大数组逐段核对。禁止对大对象直接 assert.deepEqual、assert.deepStrictEqual、整份序列化或生成全文差异。失败仅报字段路径、数量、哈希和少量截断样例，在生成差异前限制输出。
 - 若出现内存不足、进程被杀或差异异常膨胀，先查资源和退出原因，改用更小批次或流式算法再验证；不原样重跑、不靠增大堆上限硬跑。未完成项如实报告。`;

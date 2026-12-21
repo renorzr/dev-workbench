@@ -12,6 +12,28 @@ it.each(testScopes)(
     const f = await fixture(async (o) => {
       if (o.role === 'DEVELOPER') {
         prompts.push(o.prompt);
+        const tool = 'workbench_estimate_verification';
+        if (prompts.length === 1)
+          expect(o.tools?.some((t) => t.name === tool)).toBe(scope !== 'NONE');
+        if (scope === 'TARGETED') {
+          const response = await o.onRequest({
+            id: 341,
+            method: 'item/tool/call',
+            params: {
+              tool,
+              callId: 'cost-test',
+              arguments: {
+                stage: '浏览器',
+                sampleCount: 2,
+                sampleSeconds: 24,
+                remainingCount: 60,
+                spentSeconds: 24,
+                overheadSeconds: 6,
+              },
+            },
+          });
+          expect(response).toMatchObject({ success: true });
+        }
         if (prompts.length === 2) await writeFile(join(o.cwd, 'result.txt'), 'revised');
       }
     });
@@ -28,6 +50,10 @@ it.each(testScopes)(
         .runs.find((r) => r.ticketId === t.id && r.role === 'DEVELOPER')!;
       expect(run.resumeContext?.testPolicy).toMatchObject({ scope, type: 'TICKET' });
       expect(run.report?.coverage).toMatchObject({ scope });
+      if (scope === 'TARGETED') {
+        expect(run.resumeContext?.verificationEstimate).toContain('750 秒');
+        expect(prompts[0]).toContain('首轮重型验证合计以 10 分钟为目标');
+      }
       expect(prompts[0]).toContain('本次验证范围：' + scope);
       expect(prompts[0]).toContain('大型检查逐项串行');
       expect(prompts[0]).toContain('选测探测本身不列入 tests');

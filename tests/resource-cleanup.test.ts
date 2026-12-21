@@ -1,3 +1,4 @@
+import { privateGitRoot } from '../apps/server/src/modules/docker-git.js';
 import { expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { mkdir, readFile, writeFile, lstat, rename, symlink } from 'node:fs/promises';
@@ -109,12 +110,15 @@ it('removes only an accepted merged worktree, retains branch/result/history and 
   registerRoutes(app, f.w);
   try {
     const entry = await completed(f);
+    const privateRepo = privateGitRoot(f.root, entry.workspace.path);
+    await mkdir(privateRepo, { recursive: true });
     const originalMain = await git(f.repositoryPath, ['rev-parse', 'HEAD']);
     await collect(f);
     expect(source(f, entry.workspace.id)).toMatchObject({
       resourceStatus: 'CLEANED',
       cleanupResultId: entry.result.id,
     });
+    expect(await exists(privateRepo)).toBe(false);
     expect(await exists(entry.workspace.path)).toBe(false);
     expect(await git(f.repositoryPath, ['worktree', 'list', '--porcelain'])).not.toContain(
       entry.workspace.path,

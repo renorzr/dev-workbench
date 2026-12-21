@@ -1,3 +1,4 @@
+import { usePagedRows } from './Pagination';
 import { JobProgress } from './JobProgress';
 import { useState } from 'react';
 import type { DeploymentReview, Snapshot, TestScope } from '@workbench/shared';
@@ -41,6 +42,7 @@ export function BatchPanel({
   const items = snapshot.tickets.filter(
     (t) => t.status === 'REVIEW' && t.purpose === 'DEVELOPMENT' && t.currentResultId,
   );
+  const pager = usePagedRows(items, '待验收', project.id);
   const ids = items.map((t) => t.id);
   const live = review?.current;
   const batch = review?.batch;
@@ -204,8 +206,8 @@ export function BatchPanel({
           </button>
         )}
       </div>
-      <div className="batch-items">
-        {items.map((t) => (
+      <div ref={pager.start} className="batch-items">
+        {pager.rows.map((t) => (
           <div key={t.id} className="batch-item">
             <input
               type="checkbox"
@@ -231,6 +233,7 @@ export function BatchPanel({
         ))}
         {!items.length && <p className="muted">暂无待验收成果</p>}
       </div>
+      {pager.controls}
       <p className="muted">
         {review?.locked
           ? '锁定期间只自动更新本批次。等所有修改完成后一起集成部署并锁定新版，其他 Ticket 暂不加入。'
