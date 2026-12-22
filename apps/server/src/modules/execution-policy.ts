@@ -9,7 +9,20 @@ import {
 export type ExecutionReport = z.infer<typeof executionReportSchema>;
 // Stored reports accept old records without coverage. The model's strict output
 // schema must require every property, including coverage on scoped Actions.
-export function executionOutputSchema(scoped: boolean) {
+const evidenceSchema = z.object({
+  rechecks: z.array(
+    z.object({
+      failedCommand: z.string(),
+      passedCommands: z.array(z.string()),
+      reason: z.string(),
+    }),
+  ),
+});
+export function executionOutputSchema(scoped: boolean, evidence = false) {
+  if (evidence)
+    return z.toJSONSchema(
+      executionReportSchema.extend({ coverage: testCoverageSchema, ...evidenceSchema.shape }),
+    );
   return z.toJSONSchema(
     scoped
       ? executionReportSchema.extend({ coverage: testCoverageSchema })
@@ -77,7 +90,7 @@ export function ticketTestInstructions(scope: TestScope, willDeploy: boolean) {
 - 先列明改动、受影响模块及验证依据。返修以上次交付提交为基线，区分本轮修改和同步引入的变更。检查命令实际选集，非 FULL 时若自动退回全量则改用定向命令。仅 FULL 允许全量回归，并说明触发依据。
 - 恢复或返修先对照已有报告和工作区日志，检查源码、依赖、配置、资源及测试输入。仍适用的已通过检查不重复执行，写入 references 并注明证据及适用原因。历史参考不算本轮实测，不得替代 FULL 要求。证据不足时按本轮范围补测。
 - 仅用于列出候选测试的自动选测工具若失败，保留失败原因和替代依据到 diagnostics。仅当明确的替代检查覆盖所需范围且全部通过时，才可按实际测试结果交付。选测探测本身不列入 tests，不得隐去真实测试失败、必需检查失败或覆盖缺口。收尾复核时优先引用原运行的证据，不重做已完成的开发和素材。
-- 失败先定位并单项复测。无关文档或图集链接改动不得中断或重启已有回归。长流程仅运行本轮范围内用户明确要求的场景，优先使用有效检查点，保留明确要求的完整流程。记录耗时和重跑依据。
+- 失败先定位并单项复测。同一命令按执行顺序记录。拆分复测时，逐项在 diagnostics 保留原失败、原因和对应复测证据，tests 列最终实测结果。未解决的失败仍标 FAILED，不能把未完成的组合命令记为通过。无关文档或图集链接改动不得中断或重启已有回归。长流程仅运行本轮范围内用户明确要求的场景，优先使用有效检查点，保留明确要求的完整流程。记录耗时和重跑依据。
 - ${willDeploy ? 'Backend 会执行必需构建和站点验证，不提前重复，诊断确需时说明原因。' : '本项目不自动部署，不额外启动部署流程。'}
 - coverage 必填，scope 如实记录实际范围，reason 说明依据，covered 列实际覆盖，omitted 列未测项和原因，必需但未完成的标 required=true，references 只引用本 Ticket 可核实的历史 runId。tests 只列本轮执行，未运行的可选项放 omitted。`;
 }
@@ -85,6 +98,7 @@ export const ticketReportError = '测试报告与 Ticket 回归范围不符或�
 export function validateTicketReport(report: ExecutionReport, scope: TestScope) {
   if (report.outcome !== 'COMPLETED') return report;
   const actual = report.coverage?.scope;
+  report = batchChecks(report);
   const order: TestScope[] = ['NONE', 'MINIMAL', 'TARGETED', 'FULL'];
   if (
     !actual ||
@@ -100,6 +114,9 @@ export function validateTicketReport(report: ExecutionReport, scope: TestScope) 
       diagnostics: [
         ...report.diagnostics,
         `所选范围 ${scope}，报告范围 ${actual ?? '缺失'}。请核对证据，不重复已完成的检查。`,
+        ...report.tests
+          .filter((t) => t.result === 'FAILED')
+          .map((t) => '待核对失败项：' + t.command),
       ],
     };
   return validateActionReport(report, scope, false);
@@ -216,4 +233,48 @@ export function batchChecks(report: ExecutionReport, required: string[] = []): E
     };
   }
   return { ...report, tests, diagnostics };
+}
+
+// Different commands cannot be matched by substring or inferred from free text.
+// Require a separate evidence review with a concrete mapping for every failure.
+export function reviewTicketChecks(
+  previous: ExecutionReport,
+  report: ExecutionReport,
+  raw: unknown,
+  scope: TestScope,
+): ExecutionReport {
+  if (report.outcome !== 'COMPLETED') return report;
+  const parsed = evidenceSchema.safeParse(raw);
+  const passed = new Set(
+    report.tests
+      .filter((t) => t.result === 'PASSED' && t.details.trim())
+      .map((t) => t.command.trim())
+      .filter(Boolean),
+  );
+  const diagnostics = [...report.diagnostics];
+  const missing: string[] = [];
+  for (const test of previous.tests.filter((t) => t.result === 'FAILED')) {
+    const command = test.command.trim();
+    const proof =
+      parsed.success && parsed.data.rechecks.find((r) => r.failedCommand.trim() === command);
+    if (command && passed.has(command)) diagnostics.push('原检查复测通过：' + JSON.stringify(test));
+    else if (
+      scope !== 'FULL' &&
+      command &&
+      proof &&
+      proof.reason.trim() &&
+      proof.passedCommands.length &&
+      proof.passedCommands.every((c) => passed.has(c.trim()))
+    )
+      diagnostics.push('拆分复测：' + JSON.stringify({ test, proof }));
+    else missing.push('缺少对应复测证据：' + command);
+  }
+  if (missing.length)
+    return {
+      ...report,
+      outcome: 'FAILED',
+      summary: '未能核实原失败项的复测结果',
+      diagnostics: [...diagnostics, ...missing],
+    };
+  return { ...report, diagnostics };
 }

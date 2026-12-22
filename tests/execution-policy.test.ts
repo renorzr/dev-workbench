@@ -6,6 +6,7 @@ import { eq } from 'drizzle-orm';
 import { runs, jobs, locks, projectClaims, approvals, tickets } from '@workbench/database';
 import type { RunOptions, TurnResult } from '@workbench/runtime-adapter';
 import { fixture, until } from './helpers.js';
+import { completedReport, rejectedRepair } from '../apps/server/src/modules/finalization.js';
 import { ticketDiscussion } from '../apps/server/src/modules/discussion.js';
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -727,3 +728,66 @@ it('does not loop or deliver when the repair also fails', async () => {
     await f.close();
   }
 });
+
+it.each(['mapped', 'missing', 'changed'])(
+  'reviews a rejected reconstructed Ticket report once (%s)',
+  async (mode) => {
+    const f = await fixture();
+    try {
+      const failed = {
+        command: 'node --test a b',
+        result: 'FAILED',
+        details: 'b failed; fixed then ran separately',
+      };
+      const script = await scripted(f, async (o, n, finish) => {
+        if (!n) {
+          await writeFile(join(o.cwd, 'result.txt'), 'done');
+          return { ...finish({}), text: 'malformed' };
+        }
+        if (n === 1) {
+          expect(o.sandbox).toBe('read-only');
+          return finish({ ...completed, tests: [failed, ...completed.tests] });
+        }
+        expect(n).toBe(2);
+        expect(o.prompt).toContain('仅继续收尾');
+        expect(o.prompt).toContain(failed.command);
+        expect(o.threadId).toBeUndefined();
+        if (mode === 'changed') await writeFile(join(o.cwd, 'result.txt'), 'changed');
+        return finish({
+          ...completed,
+          tests: [{ command: 'node --test b', result: 'PASSED', details: 'fixed fixture' }],
+          rechecks: [
+            {
+              failedCommand: failed.command,
+              passedCommands: [mode === 'missing' ? 'not checked' : 'node --test b'],
+              reason: 'a passed in first run, b verified after fixture repair',
+            },
+          ],
+        });
+      });
+      const ticket = create(f);
+      await until(() => ['REVIEW', 'FAILED'].includes(f.w.tasks.ticket(ticket.id).status), 10000);
+      expect(script.count()).toBe(3);
+      expect(f.w.tasks.ticket(ticket.id).status).toBe(mode === 'mapped' ? 'REVIEW' : 'FAILED');
+      const rows = history(f, ticket.id);
+      expect(rows[1]?.report?.tests).toContainEqual(failed);
+      // Legacy versions persisted a terminal snapshot instead of continuing.
+      const repaired = rows[1]!;
+      const legacy = {
+        ...repaired,
+        status: 'FAILED' as const,
+        resumeContext: { ...repaired.resumeContext, snapshot: repaired.report?.git },
+      };
+      expect(rejectedRepair(legacy)).toBe(true);
+      expect(completedReport(legacy)?.tests).toContainEqual(failed);
+      expect(rejectedRepair({ ...legacy, resumeContext: { reportOnly: true } })).toBe(false);
+      if (mode === 'mapped')
+        expect(rows[2]?.report?.diagnostics).toContainEqual(
+          expect.stringContaining(failed.command),
+        );
+      else expect(f.w.tasks.ticket(ticket.id).currentResultId).toBeFalsy();
+    } finally {
+      await f.close();
+    }
+  },
+);

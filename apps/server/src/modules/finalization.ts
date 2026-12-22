@@ -25,9 +25,25 @@ export function rejectedReplay(run: Run) {
     run.report.summary === ticketReportError
   );
 }
+// Older versions stopped after the read-only report reconstruction. These
+// runs had a real runtime: keep the normal process and snapshot checks.
+export function rejectedRepair(run: Run) {
+  return (
+    !!run.ticketId &&
+    run.role === 'DEVELOPER' &&
+    run.status === 'FAILED' &&
+    run.resumeContext?.reportOnly === true &&
+    !!run.resumeContext.snapshot &&
+    !run.resumeContext.cleanup &&
+    run.report?.summary === ticketReportError &&
+    run.report.outcome === 'FAILED' &&
+    !!executionReportSchema.safeParse(run.report).data?.tests.some((t) => t.result === 'FAILED')
+  );
+}
 export function completedReport(run: Run) {
   if (!(
     rejectedReplay(run) ||
+    rejectedRepair(run) ||
     run.resumeContext?.finalizePending ||
     (run.status === 'FAILED' && run.error === legacyError)
   ))

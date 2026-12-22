@@ -147,3 +147,46 @@ it('keeps approval scope on pause and blocks silent reapproval changes', async (
     await f.close();
   }
 });
+
+it('keeps failed Ticket attempts as diagnostics only after an identical later pass', () => {
+  const pass = { command: 'node --test a b', result: 'PASSED' as const, details: 'fixed' };
+  const fail = { ...pass, result: 'FAILED' as const, details: 'fixture failed' };
+  const report = {
+    outcome: 'COMPLETED' as const,
+    summary: 'done',
+    tests: [fail, pass],
+    remaining: [],
+    diagnostics: [],
+    coverage: {
+      scope: 'TARGETED' as const,
+      reason: 'changed',
+      covered: ['a', 'b'],
+      omitted: [],
+      references: [],
+    },
+  };
+  const checked = validateTicketReport(report, 'TARGETED');
+  expect(checked.outcome).toBe('COMPLETED');
+  expect(checked.tests).toEqual([pass]);
+  expect(checked.diagnostics.join(' ')).toContain(fail.details);
+  expect(report.tests).toEqual([fail, pass]);
+  for (const tests of [
+    [pass, fail],
+    [fail, { ...pass, command: 'node --test b' }],
+    [fail, pass, fail],
+  ]) {
+    expect(validateTicketReport({ ...report, tests }, 'TARGETED').outcome).toBe('FAILED');
+  }
+  expect(
+    validateTicketReport(
+      {
+        ...report,
+        coverage: {
+          ...report.coverage,
+          omitted: [{ check: 'a', required: true, reason: 'missing' }],
+        },
+      },
+      'TARGETED',
+    ).outcome,
+  ).toBe('FAILED');
+});
