@@ -408,7 +408,10 @@ export class Agents {
               exportContext +
               (input.role === 'ASSISTANT' && !input.reviewOnly ? imageInstructions : '') +
               (dockerJob
-                ? '\n你在独立 Docker 容器中运行。只在工作目录开发。主仓库文件及宿主机凭证未挂载。仅在容器内运行临时服务，本轮结束时容器自动回收。' +
+                ? '\n你在独立 Docker 容器中运行。只在工作目录开发。仅在容器内运行临时服务，本轮结束时容器自动回收。' +
+                  (input.reviewOnly
+                    ? '只读复核不挂载项目凭证。'
+                    : '主项目根目录下的 .secrets 普通目录自动只读共享。优先使用工作区 .secrets；如有本地配置或路径冲突，可从 projectRoot/.secrets 按需读取。无需用户重复授权或提供密钥，不复制、不输出凭证。其余主仓库文件和宿主机个人配置未挂载。') +
                   (input.reviewOnly
                     ? '只读复核，不得修改仓库。'
                     : '当前 Ticket 有持久化独立 Git 仓库。先检查 git status、git ls-files -u 和已有合并或变基状态，保留已有修改。逐项解决冲突并 git add 或 git rm，完成合并提交或继续变基。可在当前 Ticket 分支提交开发成果，提交信息概括改动。不要切换、改写默认分支、推送或重置已有成果。提交由工作台自动导入。' +

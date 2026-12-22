@@ -1,13 +1,53 @@
 import { CodexRuntime } from '@workbench/runtime-adapter';
 import { it, expect } from 'vitest';
-import { mkdtemp, rm, readFile, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, writeFile, symlink, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { repo } from './helpers.js';
 import { addWorktree, git } from '../apps/server/src/infrastructure/git.js';
-import { DockerWorkers } from '../apps/server/src/modules/docker-workers.js';
+import { DockerWorkers, projectSecretMounts } from '../apps/server/src/modules/docker-workers.js';
 import { docker } from '../apps/server/src/modules/docker-resources.js';
+it('shares only a project secret directory and preserves workspace overrides', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'wb-credentials-'));
+  try {
+    const repository = await repo(root),
+      workspace = join(root, 'ticket');
+    await addWorktree(repository, workspace, 'workbench/ticket', 'main');
+    const source = join(repository, '.secrets'),
+      target = join(workspace, '.secrets');
+    const mounts = (readOnly = false) =>
+      projectSecretMounts({ repo: repository, workspace, readOnly });
+    expect(await mounts()).toEqual([]);
+    await symlink(root, source);
+    expect(await mounts()).toEqual([]);
+    await rm(source);
+    await mkdir(source);
+    await writeFile(join(source, 'voice.key'), 'test-only');
+    const primary = ['--mount', 'type=bind,src=' + source + ',dst=' + source + ',readonly'];
+    expect(await mounts()).toEqual(primary);
+    await writeFile(join(workspace, '.gitignore'), '/.secrets/\n');
+    expect(await mounts(true)).toEqual([]);
+    await symlink(source, target);
+    expect(await mounts()).toEqual(primary);
+    await rm(target);
+    expect(await mounts()).toEqual([
+      ...primary,
+      '--mount',
+      'type=bind,src=' + source + ',dst=' + target + ',readonly',
+    ]);
+    expect(await readdir(target)).toEqual([]);
+    await writeFile(join(target, 'local.key'), 'local');
+    expect(await mounts()).toEqual(primary);
+    expect(await readFile(join(target, 'local.key'), 'utf8')).toBe('local');
+    await git(workspace, ['add', '-f', '.secrets/local.key']);
+    await rm(join(target, 'local.key'));
+    expect(await mounts()).toEqual(primary);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.runIf(process.env.WB_DOCKER_TEST === '1')(
   'runs isolated Codex app servers and serializes heavy slots',
   async () => {
@@ -139,6 +179,11 @@ it.runIf(process.env.WB_DOCKER_TEST === '1')(
       return (command: string) => docker(['exec', id, 'sh', '-ec', command]);
     };
     try {
+      await writeFile(join(repository, '.gitignore'), '/.secrets/\n');
+      await main('add', '.gitignore');
+      await main('commit', '-m', 'Ignore local credentials');
+      await mkdir(join(repository, '.secrets'));
+      await writeFile(join(repository, '.secrets/voice.key'), 'fixture', { mode: 0o600 });
       await addWorktree(repository, workspace, branch, 'main');
       await writeFile(join(workspace, 'README.md'), 'ticket\n');
       await host('commit', '-am', 'ticket');
@@ -151,6 +196,14 @@ it.runIf(process.env.WB_DOCKER_TEST === '1')(
       const stages = await host('ls-files', '-u');
       expect(stages.split('\n')).toHaveLength(3);
       let sh = await start();
+      await sh(
+        'test -s .secrets/voice.key && test ! -w .secrets/voice.key && test -r ' +
+          repository +
+          '/.secrets/voice.key && test ! -e ' +
+          repository +
+          '/README.md',
+      );
+      expect(await readdir(join(workspace, '.secrets'))).toEqual([]);
       expect(await sh('git ls-files -u')).toBe(stages);
       expect(await sh('git rev-parse MERGE_HEAD')).toBe(upstream);
       expect(await sh('git rev-parse refs/workbench/results/' + result)).toBe(base);
@@ -175,6 +228,7 @@ it.runIf(process.env.WB_DOCKER_TEST === '1')(
       await expect(host('rev-parse', '--verify', 'MERGE_HEAD')).rejects.toThrow();
       await expect(host('config', '--local', '--get', 'core.hooksPath')).rejects.toThrow();
       sh = await start(true);
+      await sh('test ! -e .secrets/voice.key && test ! -e ' + repository + '/.secrets/voice.key');
       await sh(
         'test ! -w /workbench-git/HEAD && test ! -w README.md && test ! -w /workbench-objects',
       );

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdir, realpath, lstat, rm, mkdtemp } from 'node:fs/promises';
+import { mkdir, realpath, lstat, rm, mkdtemp, readdir } from 'node:fs/promises';
 import { join, resolve, dirname } from 'node:path';
 import { execFile } from 'node:child_process';
 
 import { CodexRuntime, inspectCodexExecutable, type Runtime } from '@workbench/runtime-adapter';
+import { git } from '../infrastructure/git.js';
 import { prepareGit, refreshRefs, importGit, type PrivateGit } from './docker-git.js';
 import { DockerResources, docker, projectFile } from './docker-resources.js';
 
@@ -13,6 +14,41 @@ const mount = (src: string, dst = src, ro = true) => {
     throw Error('Docker 挂载路径不能含逗号、双引号或换行');
   return ['--mount', 'type=bind,src=' + src + ',dst=' + dst + (ro ? ',readonly' : '')];
 };
+async function entry(path: string) {
+  return lstat(path).catch((e) => {
+    if (e.code !== 'ENOENT') throw e;
+    return undefined;
+  });
+}
+
+// The project opts in by keeping a local .secrets directory. Never mount the
+// repository itself or follow a source symlink into a different directory.
+export async function projectSecretMounts({
+  repo,
+  workspace,
+  readOnly,
+}: Pick<DockerInput, 'repo' | 'workspace' | 'readOnly'>) {
+  if (readOnly) return [];
+  const source = join(repo, '.secrets');
+  if (!(await entry(source))?.isDirectory() || (await realpath(source)) !== source) return [];
+  const args = mount(source);
+  const target = join(workspace, '.secrets');
+  const local = await entry(target);
+  // Keep workspace-specific configuration intact. The original absolute
+  // path remains available for scripts that accept an explicit key path.
+  if (local && (!local.isDirectory() || (await readdir(target)).length)) return args;
+  const ignored = await git(workspace, ['check-ignore', '-q', '--', '.secrets/']).then(
+    () => true,
+    (e) => {
+      if (e.code === 1) return false;
+      throw e;
+    },
+  );
+  if (!ignored || (await git(workspace, ['ls-files', '--', '.secrets']))) return args;
+  // Let the workspace owner create the empty mount point, not the Docker daemon.
+  if (!local) await mkdir(target, { mode: 0o700 });
+  return [...args, ...mount(source, target)];
+}
 type Worker = {
   git?: PrivateGit;
   id: string;
@@ -173,6 +209,7 @@ export class DockerWorkers {
         '--env',
         'GIT_OPTIONAL_LOCKS=0',
         ...mount(workspace, workspace, !!input.readOnly),
+        ...(await projectSecretMounts(input)),
         ...mount(pointer, join(workspace, '.git')),
         ...mount(meta, '/workbench-git', !!input.readOnly),
         ...mount(objects, '/workbench-objects'),
