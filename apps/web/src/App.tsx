@@ -2413,7 +2413,7 @@ function TicketDetail({
             </>
           ) : tab === 'execution' ? (
             <>
-              <JobControls job={job} projectId={snapshot.project.id} execute={execute} />
+              <JobControls job={job} snapshot={snapshot} execute={execute} />
               {historyError && (
                 <p className="execution-log-error" role="alert">
                   执行历史加载失败：{historyError}。正在自动重试。
@@ -3220,17 +3220,36 @@ function TicketDevelopmentControls({
 }
 function JobControls({
   job,
-  projectId,
+  snapshot,
   execute,
 }: {
   job?: Job;
-  projectId: string;
+  snapshot: Snapshot;
   execute: Execute;
 }) {
-  const [showDiff, setShowDiff] = useState(false),
+  const [openBatch, setOpenBatch] = useState(false),
+    [showDiff, setShowDiff] = useState(false),
     [review, setReview] = useState(''),
     [busy, setBusy] = useState(false);
   if (!job) return null;
+  const projectId = snapshot.project.id;
+  const batch =
+    job.jobType === 'ACTION' && snapshot.actions.find((a) => a.id === job.targetId)?.reviewBatch;
+  const reselect =
+    batch &&
+    (job.deployment ||
+      (job.status === 'FAILED' &&
+        (!batch.commit ||
+          snapshot.actions.find((a) => a.reviewBatch)?.id !== job.targetId ||
+          !snapshot.workspaces.some(
+            (w) => w.id === job.workspaceId && w.resourceStatus === 'ACTIVE',
+          ) ||
+          Object.entries(batch.inputs).some(
+            ([id, result]) =>
+              !snapshot.tickets.some(
+                (t) => t.id === id && t.status === 'REVIEW' && t.currentResultId === result,
+              ),
+          ))));
   const endpoint = `/api/projects/${projectId}/jobs/${job.id}`;
   const resume = async (confirmChanged = false) => {
     setBusy(true);
@@ -3241,6 +3260,12 @@ function JobControls({
           setShowDiff(false);
           setReview('');
         } catch (error) {
+          if (
+            batch &&
+            error instanceof ApiError &&
+            ['BATCH_RETRY', 'BATCH_CHANGED', 'RESULT_CHANGED', 'REVIEW_LOCKED'].includes(error.code)
+          )
+            setOpenBatch(true);
           if (
             error instanceof ApiError &&
             ['WORKSPACE_CHANGED', 'RECOVERY_REVIEW_REQUIRED'].includes(error.code)
@@ -3299,15 +3324,25 @@ function JobControls({
               <GitCompareArrows size={14} />
               查看 Diff
             </button>
-            <FinalizeButton job={job} execute={execute} disabled={busy} />
-            <button
-              className={job.finalizeRunId ? 'button' : 'button primary'}
-              disabled={busy}
-              onClick={() => void resume()}
-            >
-              <Play size={14} />
-              恢复任务
-            </button>
+            {batch && (
+              <button className="button" onClick={() => setOpenBatch(true)}>
+                <Layers3 size={14} />
+                重新选择集成成果
+              </button>
+            )}
+            {!reselect && (
+              <>
+                <FinalizeButton job={job} execute={execute} disabled={busy} />
+                <button
+                  className={job.finalizeRunId ? 'button' : 'button primary'}
+                  disabled={busy}
+                  onClick={() => void resume()}
+                >
+                  <Play size={14} />
+                  {batch ? '继续原批次' : '恢复任务'}
+                </button>
+              </>
+            )}
           </>
         )}
         {!terminal(job.status) && (
@@ -3320,6 +3355,13 @@ function JobControls({
           </button>
         )}
       </div>
+      {openBatch && (
+        <RecoveryBatchPanel
+          snapshot={snapshot}
+          execute={execute}
+          close={() => setOpenBatch(false)}
+        />
+      )}
       {showDiff && (
         <JobDiffDialog
           job={job}
@@ -3330,6 +3372,27 @@ function JobControls({
         />
       )}
     </div>
+  );
+}
+function RecoveryBatchPanel({
+  snapshot,
+  execute,
+  close,
+}: {
+  snapshot: Snapshot;
+  execute: Execute;
+  close: () => void;
+}) {
+  const review = useDeploymentReview(snapshot.project);
+  return (
+    <Modal title="集成验收" close={close}>
+      <BatchPanel
+        snapshot={snapshot}
+        review={review}
+        updated={() => execute(async () => {}, '')}
+        close={close}
+      />
+    </Modal>
   );
 }
 function ActionsPanel({
@@ -3458,7 +3521,7 @@ function ActionsPanel({
         ) : (
           <>
             <JobProgress job={job} action={action} />
-            <JobControls job={job} projectId={snapshot.project.id} execute={execute} />
+            <JobControls job={job} snapshot={snapshot} execute={execute} />
             <RunList jobs={snapshot.jobs} runs={snapshot.runs.filter((r) => r.jobId === job?.id)} />
           </>
         )}
@@ -3654,7 +3717,7 @@ function QueuePanel({ snapshot, execute }: { snapshot: Snapshot; execute: Execut
                         action={snapshot.actions.find((a) => a.id === job.targetId)}
                       />
                     )}
-                    <JobControls job={job} projectId={snapshot.project.id} execute={execute} />
+                    <JobControls job={job} snapshot={snapshot} execute={execute} />
                   </div>
                 ))
               }

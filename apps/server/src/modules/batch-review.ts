@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNotNull } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull } from 'drizzle-orm';
 import {
   actions,
   deployments,
@@ -508,6 +508,41 @@ export class BatchReview {
   }
   private resultCommit(rid: string) {
     return new Dependencies(this.db).result(rid).commit;
+  }
+  assertLatest(actionId: string) {
+    const action = this.tasks.action(actionId);
+    const p = this.project(action.projectId);
+    const latest = this.db
+      .select({ id: actions.id })
+      .from(actions)
+      .where(and(eq(actions.projectId, p.id), isNotNull(actions.reviewBatch)))
+      .orderBy(desc(actions.createdAt))
+      .get();
+    const pending = this.pending(p.id);
+    if (
+      latest?.id !== actionId ||
+      (pending && pending.id !== actionId) ||
+      p.acceptingBatchId ||
+      p.status !== 'ACTIVE' ||
+      p.deploymentMode === 'NONE'
+    )
+      throw new DomainError(
+        'BATCH_RETRY',
+        '已有更新的集成或当前项目不可集成，请从集成验收面板核对成果',
+      );
+    this.validate(p.id, requireValue(action.reviewBatch).inputs);
+  }
+  async checkResume(actionId: string, w: Workspace) {
+    const action = this.tasks.action(actionId);
+    if (
+      w.resourceStatus !== 'ACTIVE' ||
+      w.projectId !== action.projectId ||
+      w.id !== action.workspaceId ||
+      w.branch !== 'workbench/batch-' + actionId
+    )
+      throw new DomainError('BATCH_RETRY', '原集成工作区不可用，请重新选择成果');
+    this.assertLatest(actionId);
+    await this.guard(w, requireValue(action.reviewBatch));
   }
   private async guard(w: Workspace, batch: Batch) {
     this.validate(w.projectId, batch.inputs);

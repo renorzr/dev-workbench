@@ -47,9 +47,9 @@ import {
   actionTestInstructions,
   ticketTestInstructions,
   validateTicketReport,
-  validateActionReport,
   reviewTicketChecks,
   ticketReportError,
+  validateActionReport,
   batchChecks,
   executionOutputSchema,
   executionResumeInstructions,
@@ -60,8 +60,8 @@ import {
   CleanupBlocked,
   completedReport,
   rejectedReplay,
-  settleTerminals,
   rejectedRepair,
+  settleTerminals,
 } from './finalization.js';
 import type { CleanupRecord } from '@workbench/shared';
 import {
@@ -839,6 +839,16 @@ export class Scheduler {
         !sameSnapshot(snapshot, previous.resumeContext.confirmedSnapshot)
       )
         throw new DomainError('WORKSPACE_CHANGED', '协作任务排队期间工作区发生变化');
+      const resumedBatch =
+        action?.reviewBatch &&
+        previous?.jobId === job.id &&
+        previous.status === 'FAILED' &&
+        previous.resumeContext?.confirmedSnapshot;
+      if (resumedBatch) {
+        await this.batches.checkResume(job.targetId, workspace);
+        if (!sameSnapshot(snapshot, resumedBatch))
+          throw new DomainError('BATCH_CHANGED', '排队期间集成工作区发生变化，请重新集成');
+      }
       let syncInstructions = '';
       if (ticket && previous?.jobId === job.id && previous.resumeContext?.syncOnResume) {
         const project = this.projectManager.get(job.projectId);
@@ -959,16 +969,16 @@ export class Scheduler {
       let prompt = taskPrompt;
       let pendingReview:
         | { report: ExecutionReport; snapshot: string; threadId?: string; instructions: string }
-      let evidenceReview =
-        finalize && rejectedRepair(finalize) && replay
-          ? { previous: replay, snapshot: snapshotHash(snapshot) }
-          : undefined;
         | undefined;
       let lastDelivery: { id: string; report: ExecutionReport; snapshot: string } | undefined;
       let guidance = '';
       let exhausted = false;
       let repair: { prompt: string; snapshot: string; attachments: string[] } | undefined;
       let repairs = 0;
+      let evidenceReview =
+        finalize && rejectedRepair(finalize) && replay
+          ? { previous: replay, snapshot: snapshotHash(snapshot) }
+          : undefined;
       for (let round = 0; ; round++) {
         if (this.closing) throw new Error('工作台正在关闭，停止执行');
         if (this.tasks.job(job.id).status === 'INTERRUPTING') {
@@ -978,10 +988,16 @@ export class Scheduler {
         const batch = action?.reviewBatch ? this.tasks.action(action.id).reviewBatch : null;
         const stage = batch?.step;
         if (batch) {
-          const instructions = this.batches.instructions(batch);
+          const instructions =
+            this.batches.instructions(batch) +
+            (resumedBatch && round === 0
+              ? '\n从原集成阶段恢复。先检查已暂存的修改和现有证据，保留有效修复，不重复已完成的合并。简短报告本阶段结果，后续验证由工作台调度。'
+              : '');
           prompt = stage
             ? `你是集成 Developer，任务 ${job.id} (ACTION)。不得操作工作台数据库或调度，不创建子 Agent。\n${fileContext}\n${executionInstructions}\n${instructions}\n本次验证范围：NONE（仅此准备阶段，后续按原范围验证）。coverage.scope 填 NONE，如实记录准备工作，tests 不包含后续阶段的检查。`
             : basePrompt + '\n' + instructions;
+        }
+        const reviewing = !!pendingReview;
         if (evidenceReview && ticketPolicy) {
           prompt = `仅继续收尾，原报告未通过验证策略。禁止重新开发、修改源码、提交、合并、重新制作素材、构建或部署。先核对原报告和工作区 QA 日志，只补验必要缺口，不重复已通过的浏览器实飞或无关长流程。核对每个 FAILED 的原因、断言和后续复测。tests 只记录本轮实际复核的检查和仍未解决的失败，核对已有日志时写实际核验命令和证据，不把历史命令冒充本轮重跑，不可声称原组合命令通过。对拆分复测，在 rechecks 逐项填写 failedCommand（原失败命令原文）、passedCommands（本报告 tests 中对应的通过命令原文）、reason（覆盖依据、证据路径和未测项的范围判断）。同命令重跑可填空数组。历史检查在 coverage.references 说明来源，非必需未测项放 omitted，必需项缺证据或未解决须返回 FAILED。任务：${target.description}
 ${fileContext}
@@ -989,8 +1005,6 @@ ${executionInstructions}
 ${ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy)}
 原运行 ${run.previousRunId}，原报告仅作证据：${JSON.stringify(evidenceReview.previous).slice(0, 16000)}`;
         }
-        }
-        const reviewing = !!pendingReview;
         const reportOnly = repair;
         repair = undefined;
         if (pendingReview)
@@ -2787,13 +2801,21 @@ ${ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy)}
       void this.pump(projectId);
       return this.tasks.job(jobId);
     }
+    const batch = job.jobType === 'ACTION' && this.tasks.action(job.targetId).reviewBatch;
+    const retryBatch = batch && job.status === 'FAILED';
     if (
-      job.jobType === 'ACTION' &&
-      this.tasks.action(job.targetId).reviewBatch &&
-      (job.status === 'FAILED' || deployment)
-    ) {
-      throw new DomainError('BATCH_RETRY', '请从集成验收面板重新选择成果并集成');
-    }
+      batch &&
+      (deployment ||
+        (retryBatch &&
+          (!batch.commit ||
+            !job.workspaceId ||
+            !lastRun?.resumeContext?.snapshot ||
+            lastRun.workspaceId !== job.workspaceId)))
+    )
+      throw new DomainError(
+        'BATCH_RETRY',
+        '已进入部署或缺少原集成快照，请从集成验收面板重新选择成果',
+      );
     // A read-only diagnostic run can follow the failed deployment. Only the
     // original deployment run owns the frozen result and may retry it.
     const deliveryRun =
@@ -2899,6 +2921,11 @@ ${ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy)}
         'RECOVERY_REVIEW_REQUIRED',
         '没有可靠的停止快照，请查看 Diff 后确认恢复',
       );
+    if (retryBatch) {
+      if (!workspace || !current || !recorded || !sameSnapshot(recorded, current))
+        throw new DomainError('BATCH_CHANGED', '集成工作区与失败快照不符，请重新集成');
+      await this.batches.checkResume(job.targetId, workspace);
+    }
     if (recorded && current && !sameSnapshot(recorded, current) && !confirmChanged)
       throw new DomainError(
         'WORKSPACE_CHANGED',
@@ -2913,6 +2940,7 @@ ${ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy)}
               this.tasks.ticket(job.targetId).executionAuthorization !== 'AUTHORIZED')))
       )
         throw new DomainError('NOT_RESUMABLE', '任务状态已变化，请刷新');
+      if (retryBatch) this.batches.assertLatest(job.targetId);
       if (previous)
         tx.update(runs)
           .set({
