@@ -1,3 +1,4 @@
+import { ticketVerificationContext } from './revision-verification.js';
 import { collaborations, executionEvents } from '@workbench/database';
 import { acceptedReplay } from './git-history.js';
 import { Studio, waiting, activeSession } from './studio.js';
@@ -82,6 +83,7 @@ import { git } from '../infrastructure/git.js';
 import { ticketAnswerContext } from './answers.js';
 import type { Acceptances } from './acceptances.js';
 import type { ResourceCleanup } from './resource-cleanup.js';
+import { batchVerificationContext } from './batch-verification.js';
 import { BatchReview } from './batch-review.js';
 import { Preparations } from './preparations.js';
 
@@ -807,6 +809,7 @@ export class Scheduler {
             readOnly: job.executionMode === 'READ_ONLY',
             validationOnly: action.validationOnly,
             integration: !!action.integrationContext,
+            batchReview: !!action.reviewBatch,
             willDeploy:
               !!action.reviewBatch ||
               !!action.deploymentTicketId ||
@@ -894,23 +897,14 @@ export class Scheduler {
               '解决冲突后按用户选择的回归范围处理（NONE 不执行回归测试）',
             )
           : sourceRequirements;
-      let evidence = '';
-      if (ticket?.currentResultId) {
-        const baseline = new Dependencies(this.db).result(ticket.currentResultId);
-        const prior = this.db
-          .select({ report: runs.report })
-          .from(runs)
-          .where(and(eq(runs.id, baseline.runId), eq(runs.ticketId, ticket.id)))
-          .get();
-        evidence =
-          '上次交付基线：' +
-          JSON.stringify({
-            commit: baseline.commit,
-            runId: baseline.runId,
-            tests: prior?.report?.tests,
-            coverage: prior?.report?.coverage,
-          }).slice(0, 10000);
-      }
+      const verificationContext = ticket ? ticketVerificationContext(this.db, ticket) : '';
+      const verificationPolicy = ticketPolicy
+        ? verificationContext +
+          '\n' +
+          ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy)
+        : testPolicy
+          ? actionTestInstructions(testPolicy)
+          : '';
       const basePrompt = `你是当前任务的${job.executionMode === 'READ_ONLY' ? '只读调查者' : 'Developer'}，执行模式 ${job.executionMode}。按下述目录规则工作，不自动合并或推送，不创建子 Agent，不操作工作台数据库或调度。\n${fileContext}\n任务 ${job.id} (${job.jobType})：\n${'title' in target ? target.title : ''}\n${target.description}\n固定上游成果：${JSON.stringify(workspace.dependencyInputs ?? {})}。${Object.values(
         workspace.dependencyInputs ?? {},
       )
@@ -920,7 +914,7 @@ export class Scheduler {
         })
         .join(
           '; ',
-        )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${ticketPolicy && !ticketPolicy.willDeploy ? '本项目不自动部署。' : testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback（verify 和 rollback 各自可显式设为布尔值 false，测试环境按要求关闭后不得补跑 HTTPS 探测或回滚）、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。按配方决定是否验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${syncInstructions}${answerContext}\n${executionInstructions}${ticketPolicy ? '\n' + evidence + '\n' + ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? '\n' + actionTestInstructions(testPolicy) : ''}`;
+        )}。${scopedSourceRequirements}\n批准的方案：${JSON.stringify(plan)}\n${ticketPolicy && !ticketPolicy.willDeploy ? '本项目不自动部署。' : testPolicy && !testPolicy.willDeploy ? '本维护 Action 不自动部署；完成本次操作与所选验证范围即可，不自行扩展为研发或发布。' : '本地部署由 Backend 在开发或维护完成后执行；你负责源码、配置和本轮策略要求的验证，不自行替换验收站点或启动额外部署。返回 COMPLETED 后工作台会自动构建、部署并验证。'}\n${previous ? executionResumeInstructions(previous) : ''}\n${job.executionMode === 'READ_ONLY' ? '不得修改项目、安装依赖或运行会写入项目的测试。' : testPolicy && !testPolicy.willDeploy ? '仅执行本次授权操作和所选验证，不自动配置部署或发布。' : '请完成任务并遵守本轮验证策略；未附策略时运行适当测试，保留修改供用户验收。配置本地部署时，部署配置及 scripts 必须位于当前 Ticket 工作区的已登记相对路径（默认 .workbench/deploy.json），纳入 Git 成果。Backend 从该固定成果读取配置和脚本，不读取主仓库的文件；只修改当前工作区，不修改主仓库。配置为 JSON：version=1、url、build、deploy、verify、可选 rollback（verify 和 rollback 各自可显式设为布尔值 false，测试环境按要求关闭后不得补跑 HTTPS 探测或回滚）、scripts（相对配置目录的脚本列表）、versionPath（默认 /.workbench-deployment.json）、timeoutSeconds（默认1800）。部署命令由 Backend 在 Ticket 源码目录运行，脚本用 WORKBENCH_DEPLOY_SCRIPTS_DIR 定位冻结副本；WORKBENCH_SOURCE_DIR 是源码，WORKBENCH_ARTIFACT_DIR 是产物，WORKBENCH_DEPLOYMENT_MANIFEST 是待发布的版本标识，deploy 将其发布到 versionPath。按配方决定是否验证实际地址及资源。当前维护 Action 声明了后续部署时，由 Backend 在你完成配置后执行，不自行启动其他任务或访问工作台数据库。可复用工作台 docs/templates/local-static-deploy.mjs 模板。'}\n${syncInstructions}${answerContext}\n${executionInstructions}\n${verificationPolicy}`;
       const finalize =
         previous?.jobId === job.id && previous.resumeContext?.finalizeRequested === true
           ? previous
@@ -956,7 +950,7 @@ export class Scheduler {
           )
         : '';
       const taskPrompt = finalize
-        ? `仅继续收尾，禁止重新开发、修改源码、合并、部署或重新制作素材。检查已有成果和 Git Diff，按原授权范围仅补验受影响部分，报告本次实测结果；无法确认时报告失败。任务：${target.description}\n${fileContext}\n${executionInstructions}\n${ticketPolicy ? ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy) : testPolicy ? actionTestInstructions(testPolicy) : ''}\n原报告仅供参考（原运行 ${finalize?.resumeContext?.finalizedFrom ?? finalize?.id}）。${finalize && rejectedReplay(finalize) ? '原报告未通过验证策略。逐项核对失败记录、替代检查和覆盖证据，保留原失败原因；必需检查仍有失败或缺口时不得交付。' : ''}${JSON.stringify(replay).slice(0, 16000)}`
+        ? `仅继续收尾，禁止重新开发、修改源码、合并、部署或重新制作素材。检查已有成果和 Git Diff，按原授权范围仅补验受影响部分，报告本次实测结果；无法确认时报告失败。任务：${target.description}\n${fileContext}\n${executionInstructions}\n${verificationPolicy}\n原报告仅供参考（原运行 ${finalize?.resumeContext?.finalizedFrom ?? finalize?.id}）。${finalize && rejectedReplay(finalize) ? '原报告未通过验证策略。逐项核对失败记录、替代检查和覆盖证据，保留原失败原因；必需检查仍有失败或缺口时不得交付。' : ''}${JSON.stringify(replay).slice(0, 16000)}`
         : basePrompt + studioContext;
       const diagnosis = new Diagnosis();
       const complex =
@@ -987,6 +981,10 @@ export class Scheduler {
         }
         const batch = action?.reviewBatch ? this.tasks.action(action.id).reviewBatch : null;
         const stage = batch?.step;
+        const batchContext =
+          batch && !repair
+            ? await batchVerificationContext(this.db, batch, workspace, action?.testScope ?? null)
+            : '';
         if (batch) {
           const instructions =
             this.batches.instructions(batch) +
@@ -995,7 +993,7 @@ export class Scheduler {
               : '');
           prompt = stage
             ? `你是集成 Developer，任务 ${job.id} (ACTION)。不得操作工作台数据库或调度，不创建子 Agent。\n${fileContext}\n${executionInstructions}\n${instructions}\n本次验证范围：NONE（仅此准备阶段，后续按原范围验证）。coverage.scope 填 NONE，如实记录准备工作，tests 不包含后续阶段的检查。`
-            : basePrompt + '\n' + instructions;
+            : [basePrompt, instructions, batchContext].filter(Boolean).join('\n');
         }
         const reviewing = !!pendingReview;
         if (evidenceReview && ticketPolicy) {
@@ -1013,6 +1011,7 @@ ${ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy)}
               goal: target.description,
               plan,
               scope: ticketPolicy ?? testPolicy,
+              verificationContext: batchContext || verificationContext,
               finalizeOnly: !!finalize,
               stage: stage?.kind,
               readOnly: job.executionMode === 'READ_ONLY',
@@ -1056,6 +1055,7 @@ ${ticketTestInstructions(ticketPolicy.scope, ticketPolicy.willDeploy)}
                       questionTool,
                       ...(canCollaborate ? [...assetTools, ...collaborationTools] : []),
                     ],
+              targetedBatch: !!batch && !stage && testPolicy?.scope === 'TARGETED',
               verificationScope: stage ? 'NONE' : (ticketPolicy ?? testPolicy)?.scope,
               reviewOnly: reviewing || !!reportOnly,
               reportOnly: !!reportOnly,

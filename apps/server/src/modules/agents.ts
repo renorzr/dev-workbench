@@ -1,3 +1,4 @@
+import { ticketVerificationContext } from './revision-verification.js';
 import { estimateTool, estimateVerification, costInstructions } from './verification-cost.js';
 import { TurnStream } from './turn-stream.js';
 import { chatImages, imageInput, imageTool, imageInstructions } from './chat-images.js';
@@ -114,6 +115,7 @@ export class Agents {
     replyMessageId?: string;
     outputSchema?: unknown;
     verificationScope?: TestScope;
+    targetedBatch?: boolean;
     reviewOnly?: boolean;
     reportOnly?: boolean;
     preferHigh?: boolean;
@@ -140,6 +142,7 @@ export class Agents {
     replyMessageId?: string;
     outputSchema?: unknown;
     verificationScope?: TestScope;
+    targetedBatch?: boolean;
     reviewOnly?: boolean;
     reportOnly?: boolean;
     preferHigh?: boolean;
@@ -545,7 +548,11 @@ export class Agents {
               request.params.tool === estimateTool.name
             ) {
               try {
-                const text = estimateVerification(request.params.arguments, scope);
+                const text = estimateVerification(
+                  request.params.arguments,
+                  scope,
+                  input.targetedBatch,
+                );
                 this.db
                   .update(runs)
                   .set({
@@ -1592,7 +1599,7 @@ export class Agents {
           cwd: project.repositoryPath,
           persistent: true,
           outputSchema: z.toJSONSchema(planContentSchema),
-          prompt: `你是只读 Monitor。分析当前仓库并为以下 Ticket 生成具体可执行的方案。不可修改文件，不可自行开发或审批，不创建子 Agent。若有用户修改意见，在 summary 中先简短回应具体意见以及本次如何调整，再给出修订方案；回复会展示在 Ticket 讨论中。最终严格输出 JSON，含 summary、steps(string[])、risks(string[])、affectedFiles(string[])。\nTicket ${ticketId}\n本轮回归范围为 ${current.testScope}。按此范围规划验证，NONE 不回归，MINIMAL 只做直接冒烟，TARGETED 只测影响范围，FULL 全量。不得默认追加全量或重复长流程。若有重型验证，在方案中分清必需项、可复用证据、试跑样本和扩大条件。TARGETED 首轮重型验证合计以 10 分钟为目标，先测成本再定样本数，必要时分段继续，不删减必需验收。保留用户明确的验收标准，超范围检查单列建议。\n标题：${current.title}\n需求：${current.description}\n依赖状态：${JSON.stringify(dependencyState)}\n上游不可变成果：${JSON.stringify(dependencyContext)}。用 git show <commit>:<path> 读取这些实际版本，不要只根据默认分支猜测已实现内容。依赖未就绪时只能形成初步方案，不能声称可以开发。\n历史反馈与讨论：${JSON.stringify(history.reverse().map((e) => ({ type: e.type, ...e.payload })))}${ticketAnswerContext(this.db, ticketId)}`,
+          prompt: `你是只读 Monitor。分析当前仓库并为以下 Ticket 生成具体可执行的方案。不可修改文件，不可自行开发或审批，不创建子 Agent。若有用户修改意见，在 summary 中先简短回应具体意见以及本次如何调整，再给出修订方案；回复会展示在 Ticket 讨论中。最终严格输出 JSON，含 summary、steps(string[])、risks(string[])、affectedFiles(string[])。\nTicket ${ticketId}\n本轮回归范围为 ${current.testScope}。按此范围规划验证，NONE 不回归，MINIMAL 只做直接冒烟，TARGETED 只测影响范围，FULL 全量。不得默认追加全量或重复长流程。若有重型验证，在方案中分清必需项、可复用证据、试跑样本和扩大条件。TARGETED 首轮重型验证合计以 10 分钟为目标，先测成本再定样本数，必要时分段继续，不删减必需验收。保留用户明确的验收标准，超范围检查单列建议。\n标题：${current.title}\n需求：${current.description}\n依赖状态：${JSON.stringify(dependencyState)}\n上游不可变成果：${JSON.stringify(dependencyContext)}。用 git show <commit>:<path> 读取这些实际版本，不要只根据默认分支猜测已实现内容。依赖未就绪时只能形成初步方案，不能声称可以开发。\n历史反馈与讨论（可含较早轮次）：${JSON.stringify(history.reverse().map((e) => ({ type: e.type, ...e.payload })))}${ticketAnswerContext(this.db, ticketId)}\n${ticketVerificationContext(this.db, current)}`,
         });
         if (['CANCELLED', 'DONE', 'REVIEW'].includes(this.tasks.ticket(ticketId).status)) return;
         if (result.status !== 'completed')

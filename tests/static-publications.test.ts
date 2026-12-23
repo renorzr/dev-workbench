@@ -393,3 +393,35 @@ it('does not roll back or certify an interrupted no-verify static publish, and p
     await f.close();
   }
 }, 25000);
+
+it('uses the committed static recipe across script changes without registering another hash', async () => {
+  const f = await setup();
+  try {
+    const a = await f.create();
+    await f.enroll(a.deployment.configHash!);
+    await writeFile(
+      join(f.configDir, 'deploy.json'),
+      JSON.stringify({ ...JSON.parse(f.config), deploy: { type: 'static' } }),
+    );
+    await writeFile(
+      join(f.configDir, 'static.mjs'),
+      f.script +
+        `
+if (phase==='verify') {
+  for (const path of [target,join(artifact,'.publication/public')]) {
+    try {await writeFile(join(path,'write-probe'),'x');throw Error('writable release');}
+    catch(e){if(e.code!=='EROFS')throw e;}
+  }
+}`,
+    );
+    await git(f.repositoryPath, ['commit', '-am', 'Enable static publishing']);
+    const b = await f.create();
+    expect(await f.marker()).toBe(b.deployment.id);
+    expect(await readFile(join(b.deployment.artifactPath, 'deployment.log'), 'utf8')).toContain(
+      '[PUBLISHING] static',
+    );
+    expect((await fetch(f.url + '/assets/app-' + a.deployment.id + '.js')).status).toBe(200);
+  } finally {
+    await f.close();
+  }
+}, 30000);

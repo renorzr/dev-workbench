@@ -1,4 +1,5 @@
 import { it, expect } from 'vitest';
+import { batchVerificationContext } from '../apps/server/src/modules/batch-verification.js';
 import { fixture, until } from './helpers.js';
 import { reviewSite } from './deployment-review-helpers.js';
 import {
@@ -55,6 +56,45 @@ it('publishes at three while queued, flushes the tail, isolates exclusions and a
     const original = await git(f.repositoryPath, ['rev-parse', 'HEAD']);
     const first = await wait(1);
     expect(Object.keys(first.inputs)).toHaveLength(3);
+    const workspace = { path: f.repositoryPath, projectId: p };
+    const evidence = await batchVerificationContext(db, first, workspace, 'TARGETED');
+    const pinned = db
+      .select()
+      .from(ticketResults)
+      .all()
+      .filter((r) => Object.values(first.inputs).includes(r.id));
+    expect(pinned).toHaveLength(3);
+    for (const r of pinned) expect(evidence).toContain(r.runId);
+    // The runtime writes result.txt in every Ticket alongside its feature file.
+    expect(evidence).toContain('"changedCount":4');
+    expect(evidence).toContain('"sharedCount":1');
+    expect(evidence).toContain('"shared":[["result.txt"');
+    expect(evidence).toContain('避免跑完代表后再跑其余全部实例');
+    for (const scope of ['FULL', 'NONE', 'MINIMAL'] as const)
+      expect(await batchVerificationContext(db, first, workspace, scope)).toBe('');
+    const wrong = await batchVerificationContext(
+      db,
+      { ...first, inputs: { [pinned[0]!.ticketId]: pinned[1]!.id } },
+      workspace,
+      'TARGETED',
+    );
+    expect(wrong).toContain('无可引用的单项通过报告');
+    expect(wrong).not.toContain(pinned[1]!.runId);
+    expect(
+      await batchVerificationContext(
+        db,
+        { ...first, step: { kind: 'REGENERATE' } },
+        workspace,
+        'TARGETED',
+      ),
+    ).toBe('');
+    const missing = await batchVerificationContext(
+      db,
+      { ...first, base: '0'.repeat(40) },
+      workspace,
+      'TARGETED',
+    );
+    expect(missing).toContain('不能据此缩减必测项');
     expect(Object.keys(first.rebased ?? {})).toHaveLength(2);
     expect(
       await git(f.repositoryPath, [
@@ -247,6 +287,7 @@ it('resolves consecutive conflicts in the private batch before one regeneration 
     } else if (o.prompt.includes('验证补测：仅运行检查')) {
       phases.push('validate');
       expect(o.prompt).toContain('本次验证范围：MINIMAL');
+      expect(o.prompt).not.toContain('组合验证按风险选样');
       expect(o.prompt).toContain('流式计算 SHA-256');
       expect(o.prompt).toContain('禁止对大对象直接 assert.deepEqual');
       expect(o.prompt).toContain('与对应来源单独核验');
@@ -501,7 +542,13 @@ it('extends the locked preview with only a revised ticket and rechecks a failed 
       ]),
     ).toBe('camera');
     expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain('组合验证按风险选样');
+    expect(prompts[0]).not.toContain('涉及核心逻辑或冲突解决时，扩大到相关模块');
+    expect(prompts[0]).toContain('上一批组合 {"runId"');
+    expect(prompts[0]).toContain('"changedCount":1');
+    expect(prompts[0]).toContain('"changed":["camera"]');
     expect(prompts[1]).toContain('仅补验以下');
+    expect(prompts[1]).not.toContain('组合验证按风险选样');
     expect(done.reviewBatch?.repaired).toBeFalsy();
     expect(done.reviewBatch?.manual).toBe(false);
     expect(f.w.projects.get(p).reviewLockId).toBe(f.w.projects.get(p).currentDeploymentId);

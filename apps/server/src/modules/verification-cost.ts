@@ -22,7 +22,7 @@ export const estimateTool: ToolSpec = {
   inputSchema: z.toJSONSchema(estimateInput),
 };
 
-export function estimateVerification(args: unknown, scope: TestScope) {
+export function estimateVerification(args: unknown, scope: TestScope, targetedBatch = false) {
   if (scope === 'NONE') throw Error('本轮不回归');
   const { stage, sampleCount, sampleSeconds, remainingCount, spentSeconds, overheadSeconds } =
     estimateInput.parse(args);
@@ -47,6 +47,12 @@ export function estimateVerification(args: unknown, scope: TestScope) {
     ' 秒。';
   if (scope !== 'TARGETED')
     return summary + (scope === 'FULL' ? '分段完成全部必需检查。' : '仅完成授权的最小检查。');
+  if (targetedBatch)
+    return (
+      summary +
+      (total > targetedSeconds ? '超过首轮 10 分钟目标。' : '') +
+      '组合验证只按新增风险扩测。代表场景已覆盖交互且无异常时停止同类扩样。若仍有必测缺口、实例特有差异、异常或明确要求，说明依据后仅补相关项，必要时分段完成。'
+    );
   if (total <= targetedSeconds)
     return summary + '在首轮 10 分钟目标内，证据充分即可结束，不必用满预算。';
   const fit = Math.max(0, Math.floor((targetedSeconds - spentSeconds - overheadSeconds) / unit));

@@ -73,6 +73,7 @@ export type ActionTestPolicy = {
   validationOnly: boolean;
   willDeploy: boolean;
   integration?: boolean;
+  batchReview?: boolean;
 };
 function scopeInstructions(scope: TestScope): string {
   return scope === 'NONE'
@@ -97,8 +98,8 @@ export function ticketTestInstructions(scope: TestScope, willDeploy: boolean) {
 export const ticketReportError = '测试报告与 Ticket 回归范围不符或仍有失败项';
 export function validateTicketReport(report: ExecutionReport, scope: TestScope) {
   if (report.outcome !== 'COMPLETED') return report;
-  const actual = report.coverage?.scope;
   report = batchChecks(report);
+  const actual = report.coverage?.scope;
   const order: TestScope[] = ['NONE', 'MINIMAL', 'TARGETED', 'FULL'];
   if (
     !actual ||
@@ -113,16 +114,19 @@ export function validateTicketReport(report: ExecutionReport, scope: TestScope) 
       summary: ticketReportError,
       diagnostics: [
         ...report.diagnostics,
-        `所选范围 ${scope}，报告范围 ${actual ?? '缺失'}。请核对证据，不重复已完成的检查。`,
         ...report.tests
           .filter((t) => t.result === 'FAILED')
           .map((t) => '待核对失败项：' + t.command),
+        `所选范围 ${scope}，报告范围 ${actual ?? '缺失'}。请核对证据，不重复已完成的检查。`,
       ],
     };
   return validateActionReport(report, scope, false);
 }
 export function actionTestInstructions(policy: ActionTestPolicy) {
-  const scope = scopeInstructions(policy.scope);
+  const scope =
+    policy.batchReview && policy.scope === 'TARGETED'
+      ? '只验证本次合并新增的交互、冲突解决、受影响的边界及必要证据缺口。先核对固定成果和差异，按风险选代表用例，不得因核心模块有改动就重跑整个模块。'
+      : scopeInstructions(policy.scope);
   return `Action 验证策略（本轮明确范围，通用交付描述不扩大此范围）：
 本次验证范围：${policy.scope}（${testScopeLabels[policy.scope]}）
 - ${scope}

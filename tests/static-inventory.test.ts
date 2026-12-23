@@ -1,6 +1,16 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, writeFile, readFile, cp, rm, symlink, mkdtemp, stat } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  writeFile,
+  readFile,
+  cp,
+  rm,
+  symlink,
+  mkdtemp,
+  stat,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { openDatabase, deployments } from '@workbench/database';
@@ -33,11 +43,15 @@ async function fixture() {
   async function build(
     files: Record<string, string>,
     previous?: Row,
-    mode: 'full' | 'legacy' | 'changed' = 'full',
+    mode: 'full' | 'legacy' | 'managed' | 'changed' = 'full',
   ) {
     const id = randomUUID(),
       artifactPath = join(root, 'artifacts/deployments', id);
-    const config = { artifactExecution: true, scripts: ['publish'] };
+    const config = {
+      ...(mode === 'managed' ? { deploy: { type: 'static' } } : {}),
+      artifactExecution: true,
+      scripts: ['publish'],
+    };
     const configHash = hash(
       JSON.stringify({ config, scriptHashes: { publish: hash('reviewed') } }),
     );
@@ -81,6 +95,10 @@ async function fixture() {
       items.push({ path, bytes: Buffer.byteLength(body), sha256: hash(body) });
     }
     await writeFile(join(artifactPath, 'files.json'), JSON.stringify(items));
+    await writeFile(
+      join(artifactPath, 'manifest.json'),
+      JSON.stringify({ deploymentId: id, projectId, configHash, sourceHash: id }),
+    );
     return row;
   }
   async function publish(d: Row) {
@@ -245,4 +263,69 @@ it('resumes a stopped preparation from a clean candidate without inheriting part
     api.prepare({ ...b, phase: 'PREPARING', stopConfirmed: true, recoveryAttempts: 1 }),
   ).rejects.toThrow('正在服务');
   expect(await api.isServing(b)).toBe(true);
+});
+
+it('reuses only immutable matching releases, expires extras and rolls back independently', async () => {
+  const { api, build, pointer } = await fixture();
+  async function release(d: Row) {
+    const stats = await api.publishStaticInventory(d, (await api.prepare(d))!);
+    await api.activate(d);
+    return stats;
+  }
+  const a = await build(original, undefined, 'managed');
+  expect(await release(a)).toMatchObject({ copied: 4, linked: 0 });
+  const b = await build(original, a, 'managed');
+  expect(await release(b)).toMatchObject({ copied: 0, linked: 4 });
+  const same = await stat(join(pointer, 'same'));
+  expect(same.mode & 0o222).toBe(0);
+  expect(same.ino).toBe((await stat(join(api.site(a), 'same'))).ino);
+  expect(same.ino).not.toBe((await stat(join(b.artifactPath, 'site/same'))).ino);
+  const files = { 'index.html': 'next', 'img/a.png': 'v2', same: 'same', 'new.js': 'added' };
+  const c = await build(files, b, 'managed');
+  expect(await release(c)).toMatchObject({ linked: 1, copied: 3, compatibility: 1 });
+  expect(await readFile(join(pointer, 'old.js'), 'utf8')).toBe('bundle');
+  expect(await readFile(join(pointer, 'img/a.png'), 'utf8')).toBe('v2');
+  expect(await readFile(join(api.site(b), 'img/a.png'), 'utf8')).toBe('v1');
+  await chmod(join(pointer, 'new.js'), 0o644);
+  const d = await build(files, c, 'managed');
+  expect(await release(d)).toMatchObject({ linked: 3, copied: 1, compatibility: 0 });
+  await expect(stat(join(pointer, 'old.js'))).rejects.toMatchObject({ code: 'ENOENT' });
+  await rm(api.site(a), { recursive: true });
+  expect(await readFile(join(pointer, 'same'), 'utf8')).toBe('same');
+  await api.rollback(d);
+  expect(await api.isServing(c)).toBe(true);
+});
+
+it('leaves the serving site alone on interruption or corrupt frozen input despite an identical inventory', async () => {
+  const { api, build, start } = await fixture();
+  const legacy = await start();
+  const a = await build(original, legacy, 'managed');
+  expect(await api.publishStaticInventory(a, (await api.prepare(a))!)).toMatchObject({
+    linked: 0,
+    copied: 4,
+  });
+  await api.activate(a);
+  const b = await build(original, a, 'managed');
+  await writeFile(join(b.artifactPath, 'site/same'), 'fake');
+  await expect(api.publishStaticInventory(b, (await api.prepare(b))!)).rejects.toThrow('校验失败');
+  const c = await build(original, a, 'managed');
+  await expect(
+    api.publishStaticInventory(c, (await api.prepare(c))!, () => {
+      throw Error('interrupt');
+    }),
+  ).rejects.toThrow('interrupt');
+  expect(await api.isServing(a)).toBe(true);
+});
+
+it('checks cancellation immediately before replacing the live pointer', async () => {
+  const { api, build, start } = await fixture();
+  const a = await start();
+  const b = await build(original, a, 'managed');
+  await api.publishStaticInventory(b, (await api.prepare(b))!);
+  await expect(
+    api.activate(b, undefined, () => {
+      throw Error('cancelled');
+    }),
+  ).rejects.toThrow('cancelled');
+  expect(await api.isServing(a)).toBe(true);
 });

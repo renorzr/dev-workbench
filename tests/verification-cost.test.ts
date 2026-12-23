@@ -35,3 +35,12 @@ it('preserves explicit scope and rejects invalid inputs', () => {
     expect(() => estimateVerification({ ...input, ...change }, 'TARGETED')).toThrow();
   }
 });
+
+it('does not treat unused time as a reason to expand a batch sample', () => {
+  for (const remainingCount of [2, 205]) {
+    const estimate = estimateVerification({ ...input, remainingCount }, 'TARGETED', true);
+    expect(estimate).toContain('停止同类扩样');
+    expect(estimate).not.toContain('可容纳');
+  }
+  expect(estimateVerification(input, 'FULL', true)).toContain('全部必需检查');
+});

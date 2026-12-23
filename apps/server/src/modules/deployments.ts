@@ -43,7 +43,7 @@ export const deploymentConfigSchema = z
         );
       }, '验收地址须使用 HTTPS；回环地址可用于内部检查'),
     build: z.string().trim().min(1),
-    deploy: z.string().trim().min(1),
+    deploy: z.union([z.string().trim().min(1), z.object({ type: z.literal('static') }).strict()]),
     verify: z.union([z.string().trim().min(1), z.literal(false)]),
     rollback: z.union([z.string().trim().min(1), z.literal(false)]).optional(),
     // Opt in only when publish/verify/rollback use frozen artifacts exclusively.
@@ -264,6 +264,8 @@ export class Deployments {
       if (!configuration.config) throw new Error(configuration.error!);
       const config = configuration.config;
       const staticPublication = await this.staticPublications.contract(input.projectId);
+      if (typeof config.deploy !== 'string' && !staticPublication)
+        throw Error('静态发布需要先登记站点目录');
       if (staticPublication && !config.artifactExecution)
         throw new Error('托管静态站点需要支持 artifactExecution 的冻结产物配方');
       const scriptsPath = resolve(artifactPath, 'scripts');
@@ -755,12 +757,27 @@ export class Deployments {
       this.db.select().from(workspaces).where(eq(workspaces.id, d.workspaceId)).get(),
     );
     const publishCwd = config.artifactExecution ? d.artifactPath : workspace.path;
+    let deadline = Infinity;
+    const checkActive = () => {
+      if (this.closing || this.interrupted.has(d.jobId))
+        throw new DeploymentInterrupted('部署已中断', d.id);
+      if (Date.now() >= deadline) throw Error(`静态发布超过配置的 ${config.timeoutSeconds} 秒时限`);
+    };
+    const track = (value: FileProgress) => {
+      checkActive();
+      this.progress.set(d.id, value);
+    };
     try {
       if (
         (!config.artifactExecution || (!artifactId && !resumeId)) &&
         workspace.resourceStatus !== 'ACTIVE'
       )
         throw new DeploymentFailure('源码工作区不可用，无法直接部署', d.id);
+      if (
+        typeof config.deploy !== 'string' &&
+        (!config.artifactExecution || !this.staticPublications.enabled(d))
+      )
+        throw Error('静态发布需要登记站点目录并启用 artifactExecution');
       if (resumeId) {
         if (!d.stopConfirmed) throw new DeploymentFailure('旧部署进程尚未确认停止', d.id, false);
         if (d.recoveryAttempts >= 3) throw new Error('部署自动恢复已达 3 次，请查看日志后重试部署');
@@ -768,7 +785,8 @@ export class Deployments {
         if (['PUBLISHING', 'VERIFYING', 'ROLLING_BACK', 'READY'].includes(d.phase)) {
           if (config.verify === false) throw new Error('发布曾中断，未启用站点验证，需重新部署');
           // A completed publish can have lost its response. Verify it; never replay migrations blindly.
-          await this.staticPublications.activate(d);
+          await this.staticPublications.activate(d, track, checkActive);
+          this.progress.delete(d.id);
           await this.command(d, config, 'VERIFYING', config.verify, publishCwd);
           await this.checkPublic(d, config);
           await registerPublishedResources(d.id, d.artifactPath, config.publishedResources);
@@ -794,13 +812,27 @@ export class Deployments {
           d.projectId,
           new Dependencies(this.db).result(d.resultId).commit,
         );
-      const track = (value: FileProgress) => this.progress.set(d.id, value);
       if (this.staticPublications.enabled(d)) this.update(d.id, { phase: 'PREPARING' });
-      await this.staticPublications.prepare(d, track);
+      const plan = await this.staticPublications.prepare(d, track);
       this.progress.delete(d.id);
       this.checkReview(d);
-      await this.command(d, config, 'PUBLISHING', config.deploy, publishCwd);
-      await this.staticPublications.activate(d, track);
+      if (typeof config.deploy === 'string')
+        await this.command(d, config, 'PUBLISHING', config.deploy, publishCwd);
+      else {
+        checkActive();
+        deadline = Date.now() + config.timeoutSeconds * 1000;
+        this.update(d.id, { phase: 'PUBLISHING' });
+        const stats = await this.staticPublications.publishStaticInventory(
+          d,
+          requireValue(plan, '静态发布计划'),
+          track,
+        );
+        await appendFile(
+          resolve(d.artifactPath, 'deployment.log'),
+          `\n[PUBLISHING] static ${JSON.stringify(stats)}\n`,
+        );
+      }
+      await this.staticPublications.activate(d, track, checkActive);
       await registerPublishedResources(d.id, d.artifactPath, config.publishedResources);
       this.progress.delete(d.id);
       if (config.verify !== false) {
