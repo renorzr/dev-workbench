@@ -1,10 +1,11 @@
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, or, ne, sql } from 'drizzle-orm';
 import {
   actions,
   deployments,
   executionEvents,
   projects,
   tickets,
+  ticketResults,
   workspaces,
   type Db,
 } from '@workbench/database';
@@ -142,13 +143,36 @@ export class Deployments {
     const ticket = requireValue(
       this.db.select().from(tickets).where(eq(tickets.id, ticketId)).get(),
     );
+    // Restrict the query before SQLite returns large snapshots and frozen recipes.
+    const coveringResults = this.db
+      .select({ id: ticketResults.id })
+      .from(ticketResults)
+      .where(
+        and(
+          eq(ticketResults.projectId, ticket.projectId),
+          ne(ticketResults.ticketId, ticket.id),
+          sql`EXISTS (SELECT 1 FROM json_each(${ticketResults.inputs}) WHERE key = ${ticket.id} AND value = ${ticket.currentResultId})`,
+        ),
+      );
     return this.db
       .select()
       .from(deployments)
-      .where(eq(deployments.projectId, ticket.projectId))
+      .where(
+        and(
+          eq(deployments.projectId, ticket.projectId),
+          or(
+            eq(deployments.ticketId, ticket.id),
+            ticket.currentResultId
+              ? and(
+                  isNull(deployments.batchActionId),
+                  inArray(deployments.resultId, coveringResults),
+                )
+              : undefined,
+          ),
+        ),
+      )
       .orderBy(desc(deployments.createdAt))
-      .all()
-      .filter((d) => d.ticketId === ticketId || new Dependencies(this.db).covers(d.id, ticketId));
+      .all();
   }
   required(projectId: string) {
     return (

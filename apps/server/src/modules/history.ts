@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, gt, or, sql } from 'drizzle-orm';
+import { recentLogOffset, maxLogEvents } from '@workbench/shared/execution-log';
+import { and, asc, desc, eq, gt, lt, or, sql } from 'drizzle-orm';
 import { tickets, jobs, runs, events, executionEvents, type Db } from '@workbench/database';
 import { requireValue } from '@workbench/core';
 import type { ExecutionLogPage, WorkbenchEvent } from '@workbench/shared';
@@ -63,20 +64,47 @@ export function executionLogPage(
   runId: string,
   after: number,
   limit: number,
+  before?: number,
 ): ExecutionLogPage {
   requireValue(db.select({ id: runs.id }).from(runs).where(eq(runs.id, runId)).get(), 'Run');
   // rowid is the persisted append order: timestamps and random UUIDs cannot be used as a stream cursor.
   const sequence = sql<number>`${executionEvents}.rowid`;
-  const rows = db
-    .select({
-      id: executionEvents.id,
-      runId: executionEvents.runId,
-      type: executionEvents.type,
-      payload: executionEvents.payload,
-      createdAt: executionEvents.createdAt,
-      sequence,
-    })
-    .from(executionEvents)
+  const query = () =>
+    db
+      .select({
+        id: executionEvents.id,
+        runId: executionEvents.runId,
+        type: executionEvents.type,
+        payload: executionEvents.payload,
+        createdAt: executionEvents.createdAt,
+        sequence,
+      })
+      .from(executionEvents);
+  if (before !== undefined) {
+    let end = before;
+    let page: ExecutionLogPage['events'] = [];
+    const cap = Math.min(limit, maxLogEvents);
+    // Read backwards in bounded chunks. A busy command may emit many deltas.
+    for (let batch = 32; ; batch *= 2) {
+      const size = Math.min(batch, cap - page.length);
+      const rows = query()
+        .where(and(eq(executionEvents.runId, runId), lt(sequence, end)))
+        .orderBy(desc(sequence))
+        .limit(size + 1)
+        .all();
+      page = [...rows.slice(0, size).reverse(), ...page];
+      const offset = recentLogOffset(page);
+      if (offset || rows.length <= size || page.length >= cap) {
+        return {
+          events: page.slice(offset),
+          nextCursor: page.at(-1)?.sequence ?? 0,
+          hasMore: offset > 0 || rows.length > size,
+        };
+      }
+      end = page[0].sequence;
+    }
+  }
+  const rows = query()
     .where(and(eq(executionEvents.runId, runId), gt(sequence, after)))
     .orderBy(asc(sequence))
     .limit(limit + 1)

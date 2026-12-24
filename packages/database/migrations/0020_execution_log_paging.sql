@@ -1,0 +1,1 @@
+CREATE INDEX `execution_events_run` ON `execution_events` (`run_id`);

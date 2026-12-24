@@ -197,7 +197,7 @@ export class Workbench {
       .all()
       .map((run) => ({ ...run, snapshotDetailsOmitted: compactRuns }));
   }
-  snapshot(projectId: string, compactRuns = false) {
+  snapshot(projectId: string, compactRuns = false, ticketView = false) {
     const db = this.db;
 
     const deployments = this.deployments.jobDeployments(projectId);
@@ -251,7 +251,7 @@ export class Workbench {
           return job;
         return { ...job, deployment };
       }),
-      runs: this.projectRuns(projectId, compactRuns, 0, 100),
+      runs: ticketView ? [] : this.projectRuns(projectId, compactRuns, 0, 100),
       runCount: db
         .select({ n: sql<number>`count(*)` })
         .from(tables.runs)
@@ -265,13 +265,15 @@ export class Workbench {
         .all(),
       agents: db.select().from(tables.agents).where(eq(tables.agents.projectId, projectId)).all(),
       locks: db.select().from(tables.locks).where(eq(tables.locks.projectId, projectId)).all(),
-      events: db
-        .select()
-        .from(tables.events)
-        .where(eq(tables.events.projectId, projectId))
-        .orderBy(desc(tables.events.createdAt))
-        .limit(100)
-        .all(),
+      events: ticketView
+        ? []
+        : db
+            .select()
+            .from(tables.events)
+            .where(eq(tables.events.projectId, projectId))
+            .orderBy(desc(tables.events.createdAt))
+            .limit(100)
+            .all(),
     };
   }
   async close() {

@@ -112,3 +112,27 @@ export function api<T>(
     );
   });
 }
+
+// A hidden tab should not compete with the active Ticket for connections.
+export function schedulePoll(signal: AbortSignal, delay: number, load: () => Promise<void>) {
+  if (signal.aborted) return;
+  const cancel = () => {
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', resume);
+    signal.removeEventListener('abort', cancel);
+  };
+  const resume = () => {
+    if (document.hidden) {
+      document.addEventListener('visibilitychange', resume);
+      return;
+    }
+    cancel();
+    void load();
+  };
+  const timer = setTimeout(resume, delay);
+  signal.addEventListener('abort', cancel, { once: true });
+}
+
+export function ticketPollDelay(status: string | undefined, activeDelay: number) {
+  return status === 'DONE' || status === 'CANCELLED' ? 30000 : activeDelay;
+}

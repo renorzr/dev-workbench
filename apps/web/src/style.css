@@ -590,6 +590,7 @@ select option {
   cursor: pointer;
 }
 .chat-scroll {
+  position: relative;
   overflow: auto;
   flex: 1;
   min-height: 0;
@@ -3733,6 +3734,10 @@ label.authorization-option {
   align-items: center;
   color: #a8c5db;
   flex-shrink: 0;
+}
+.execution-older {
+  width: 100%;
+  margin-bottom: 14px;
 }
 .execution-log-error {
   color: #e3b68c;

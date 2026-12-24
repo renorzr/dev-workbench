@@ -83,3 +83,82 @@ test('attaches material to a new Ticket, its discussion, and Assistant messages'
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('pastes clipboard images in chat, Ticket answers and discussion without losing text', async ({
+  page,
+  context,
+}) => {
+  const root = await mkdtemp(join(tmpdir(), 'paste-browser-'));
+  try {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    const { id } = await (
+      await page.request.post('/api/projects', {
+        data: { name: '剪贴板测试', repositoryPath: await repo(root), deploymentMode: 'NONE' },
+      })
+    ).json();
+    const project = '/projects/' + id;
+    const ticket = await (
+      await page.request.post('/api' + project + '/tickets', {
+        data: {
+          title: '贴图答复',
+          description: 'BROWSER_LIVE_ANSWER',
+          executionAuthorization: 'AUTHORIZED',
+        },
+      })
+    ).json();
+    await page.goto(project + '/tickets/' + ticket.id);
+    const answer = page.getByLabel('Ticket 答复');
+    await answer.focus();
+    await page.evaluate(async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 2;
+      const blob = await new Promise<Blob>((resolve) => canvas.toBlob((b) => resolve(b!)));
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    });
+    await answer.press('Control+v');
+    await expect(answer).toHaveValue(/^!\[.*\]\(\/api\/projects\/.*\/attachments\//);
+    await page.getByRole('button', { name: '提交答复', exact: true }).click();
+    await expect(
+      page.locator('.issue-comment-user').getByRole('img', { name: 'image.png' }),
+    ).toHaveCount(1);
+    const reply = page.getByLabel('Ticket 修改意见');
+    await reply.fill('之前替换之后');
+    await reply.evaluate((node) => (node as HTMLTextAreaElement).setSelectionRange(2, 4));
+    await reply.press('Control+v');
+    await expect(reply).toHaveValue(/^之前\n\n!\[.*\]\(.*\)\n\n之后$/);
+    await page.getByRole('button', { name: '发表评论' }).click();
+    await expect(
+      page.locator('.issue-comment-user').getByRole('img', { name: 'image.png' }),
+    ).toHaveCount(2);
+
+    await page.goto(project + '/assistant');
+    const chat = page.getByLabel('发送给 Assistant');
+    await chat.focus();
+    await chat.press('Control+v');
+    await expect(chat).toHaveValue(/^!\[.*\]\(.*\)$/);
+    await chat.press('Enter');
+    await expect(page.getByRole('img', { name: 'image.png' })).toBeVisible();
+    await page.evaluate(() => navigator.clipboard.writeText('仅文字'));
+    await chat.press('Control+v');
+    await expect(chat).toHaveValue('仅文字');
+    await expect(page.getByRole('button', { name: '添加附件' })).toBeEnabled();
+    await chat.evaluate((field) => {
+      for (const name of ['first.png', 'second.png']) {
+        const data = new DataTransfer();
+        const bytes = Uint8Array.from(
+          atob(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jflsAAAAASUVORK5CYII=',
+          ),
+          (c) => c.charCodeAt(0),
+        );
+        data.items.add(new File([bytes], name, { type: 'image/png' }));
+        field.dispatchEvent(
+          new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }),
+        );
+      }
+    });
+    await expect(chat).toHaveValue(/^仅文字\n\n!\[first.png\]\(.*\)\n\n!\[second.png\]\(.*\)$/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

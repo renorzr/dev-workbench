@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ImageGallery, pictures, groupPictures } from './ImageGallery';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -31,9 +32,9 @@ const components: Components = {
       return (
         <span className="inline-attachment">
           {type === 'audio' ? (
-            <audio controls preload="metadata" src={href} />
+            <audio controls preload="none" src={href} />
           ) : (
-            <video controls playsInline preload="metadata" src={href} />
+            <video controls playsInline preload="none" src={href} />
           )}
           {download}
         </span>
@@ -63,7 +64,13 @@ const components: Components = {
   ),
 };
 
-export function RenderMarkdown({ text, className = '' }: { text: string; className?: string }) {
+export const RenderMarkdown = memo(function RenderMarkdown({
+  text,
+  className = '',
+}: {
+  text: string;
+  className?: string;
+}) {
   return (
     <div className={`markdown ${className}`.trim()}>
       <Markdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components}>
@@ -71,4 +78,4 @@ export function RenderMarkdown({ text, className = '' }: { text: string; classNa
       </Markdown>
     </div>
   );
-}
+});

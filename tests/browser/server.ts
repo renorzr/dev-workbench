@@ -60,6 +60,16 @@ const { app, workbench } = await createApp({
         if (options.prompt.includes('BROWSER_ENDED_ANSWER')) void request.catch(() => {});
         else await request;
       }
+      if (options.role === 'DEVELOPER' && options.prompt.includes('BROWSER_PAGED_LOG')) {
+        for (let i = 1; i <= 19; i++)
+          options.onEvent({
+            method: 'item/completed',
+            params: {
+              turnId: 'paged-turn',
+              item: { id: 'step-' + i, type: 'agentMessage', text: '步骤 ' + i },
+            },
+          });
+      }
       if (options.role === 'DEVELOPER' && options.prompt.includes('BROWSER_STREAM_LOG')) {
         const payload = { threadId: 'browser-thread', turnId: 'browser-turn' };
         for (const command of ['prepare first', 'prepare second'])

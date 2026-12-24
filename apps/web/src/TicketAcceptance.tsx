@@ -1,7 +1,7 @@
 import { TicketNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import type { Project, Ticket, TicketAcceptanceDetail, TestScope } from '@workbench/shared';
-import { api } from './api';
+import { api, schedulePoll } from './api';
 import { formatDateTime } from './time';
 import { MainlineWorkspaceChanges } from './MainlineWorkspaceChanges';
 import { RegressionScope } from './RegressionScope';
@@ -33,10 +33,27 @@ export function TicketAcceptance({
     diff: string;
   } | null>(null);
   const detail = state?.ticketId === ticket.id ? state.detail : null;
+  const record = detail?.acceptance;
+  const confirmedVersion =
+    record?.status === 'FAILED' &&
+    record.resultId === detail?.resultId &&
+    (project.deploymentMode === 'NONE' || !!record.deploymentId);
+  const queued = record && ['PENDING', 'REGISTERING'].includes(record.status);
+  const integration =
+    detail?.mainline.integration?.resultId === detail?.resultId
+      ? detail?.mainline.integration
+      : null;
+  const integrating = integration && ['PENDING', 'RUNNING'].includes(integration.status);
+  const preparing =
+    detail?.preparation &&
+    ['PENDING', 'CLAIMED', 'RUNNING', 'BLOCKED', 'PAUSED', 'INTERRUPTING'].includes(
+      detail.preparation.status,
+    );
+  const monitoring = !!queued || !!integrating || !!preparing;
+  const busy = sending || monitoring;
   useEffect(() => {
     let disposed = false;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
     setError('');
     setChanges(null);
     const load = async () => {
@@ -54,34 +71,21 @@ export function TicketAcceptance({
       } catch (e) {
         if (!disposed) setError(e instanceof Error ? e.message : '验收提交加载失败');
       } finally {
-        if (!disposed) timer = setTimeout(() => void load(), 1500);
+        if (!disposed)
+          schedulePoll(
+            controller.signal,
+            ticket.status === 'DONE' && !monitoring ? 5000 : 1500,
+            load,
+          );
       }
     };
     void load();
     return () => {
       disposed = true;
       controller.abort();
-      clearTimeout(timer);
     };
-  }, [ticket.id, ticket.updatedAt]);
+  }, [ticket.id, ticket.updatedAt, ticket.status, monitoring]);
   if (ticket.purpose !== 'DEVELOPMENT') return null;
-  const record = detail?.acceptance;
-  const confirmedVersion =
-    record?.status === 'FAILED' &&
-    record.resultId === detail?.resultId &&
-    (project.deploymentMode === 'NONE' || !!record.deploymentId);
-  const queued = record && ['PENDING', 'REGISTERING'].includes(record.status);
-  const integration =
-    detail?.mainline.integration?.resultId === detail?.resultId
-      ? detail?.mainline.integration
-      : null;
-  const integrating = integration && ['PENDING', 'RUNNING'].includes(integration.status);
-  const preparing =
-    detail?.preparation &&
-    ['PENDING', 'CLAIMED', 'RUNNING', 'BLOCKED', 'PAUSED', 'INTERRUPTING'].includes(
-      detail.preparation.status,
-    );
-  const busy = sending || !!queued || !!integrating || !!preparing;
   const unaccepted = detail?.inputs.filter((input) => !input.accepted) ?? [];
   const submit = async () => {
     if (sending || !detail?.resultId) return;

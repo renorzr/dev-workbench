@@ -2,13 +2,12 @@ import { ActionNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import type { Project, DeploymentReview, TestScope } from '@workbench/shared';
-import { api } from './api';
+import { api, schedulePoll, ticketPollDelay } from './api';
 import { RegressionScope } from './RegressionScope';
-export function useDeploymentReview(project: Project) {
+export function useDeploymentReview(project: Project, status?: string) {
   const [state, setState] = useState<DeploymentReview | null>(null);
   useEffect(() => {
     let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
     const controller = new AbortController();
     const load = async () => {
       try {
@@ -22,16 +21,15 @@ export function useDeploymentReview(project: Project) {
       } catch {
         if (!disposed) setState(null);
       } finally {
-        if (!disposed) timer = setTimeout(() => void load(), 2000);
+        if (!disposed) schedulePoll(controller.signal, ticketPollDelay(status, 2000), load);
       }
     };
     void load();
     return () => {
       disposed = true;
       controller.abort();
-      clearTimeout(timer);
     };
-  }, [project.id, project.currentDeploymentId]);
+  }, [project.id, project.currentDeploymentId, status]);
   return state?.projectId === project.id ? state : null;
 }
 export function DeploymentStateBadge({

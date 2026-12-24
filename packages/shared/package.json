@@ -5,6 +5,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./release": "./src/release.ts",
+    "./execution-log": "./src/execution-log.ts",
     "./attachments": "./src/attachments.ts"
   },
   "license": "MPL-2.0"

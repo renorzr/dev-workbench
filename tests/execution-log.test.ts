@@ -1,6 +1,10 @@
 import { it, expect } from 'vitest';
 import type { ExecutionLogEvent } from '@workbench/shared';
-import { executionActivities, readableRunOutput } from '../apps/web/src/execution-log.js';
+import {
+  executionActivities,
+  readableRunOutput,
+  recentLogOffset,
+} from '../apps/web/src/execution-log.js';
 function events(input: { type: string; payload: Record<string, unknown> }[]): ExecutionLogEvent[] {
   return input.map((e, i) => ({
     ...e,
@@ -157,4 +161,34 @@ it('shows report summaries instead of raw or partially streamed JSON', () => {
   expect(readableRunOutput('{"summary":"方案摘要","steps":["实现"]}')).toBe('方案摘要');
   expect(readableRunOutput('{"outcome":"COMPL')).toBeNull();
   expect(readableRunOutput('先检查依赖和测试。')).toBe('先检查依赖和测试。');
+});
+
+it('keeps recent activities together across delta bursts and bounds very long output', () => {
+  const trace = events(
+    Array.from({ length: 12 }, (_, i) => [
+      {
+        type: 'item/started',
+        payload: { item: { id: String(i), type: 'commandExecution', command: 'command ' + i } },
+      },
+      ...Array.from({ length: 10 }, () => ({
+        type: 'item/commandExecution/outputDelta',
+        payload: { itemId: String(i), delta: '.' },
+      })),
+      { type: 'item/completed', payload: { item: { id: String(i), type: 'commandExecution' } } },
+    ]).flat(),
+  );
+  const recent = executionActivities(trace.slice(recentLogOffset(trace)), 'RUNNING');
+  expect(recent).toHaveLength(8);
+  expect(recent[0]).toMatchObject({
+    title: 'command 4',
+    output: '..........',
+    status: 'COMPLETED',
+  });
+  const burst = events(
+    Array.from({ length: 650 }, () => ({
+      type: 'item/commandExecution/outputDelta',
+      payload: { itemId: 'long', delta: '.' },
+    })),
+  );
+  expect(recentLogOffset(burst)).toBe(150);
 });

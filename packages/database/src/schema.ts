@@ -271,27 +271,51 @@ export const projectClaims = sqliteTable('project_write_claims', {
     .notNull()
     .references(() => runs.id),
 });
-export const executionEvents = sqliteTable('execution_events', {
-  ...base(),
-  runId: text('run_id')
-    .notNull()
-    .references(() => runs.id),
-  type: text('type').notNull(),
-  payload: text('payload', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
-});
-export const events = sqliteTable('events', {
-  ...base(),
-  type: text('type').notNull(),
-  payload: text('payload', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
-});
-export const outbox = sqliteTable('outbox_events', {
-  id: text('id')
-    .primaryKey()
-    .references(() => events.id),
-  projectId: projectId(),
-  deliveredAt: integer('delivered_at'),
-  attempts: integer('attempts').notNull().default(0),
-});
+export const executionEvents = sqliteTable(
+  'execution_events',
+  {
+    ...base(),
+    runId: text('run_id')
+      .notNull()
+      .references(() => runs.id),
+    type: text('type').notNull(),
+    payload: text('payload', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+  },
+  (t) => [index('execution_events_run').on(t.runId)],
+);
+export const events = sqliteTable(
+  'events',
+  {
+    ...base(),
+    type: text('type').notNull(),
+    payload: text('payload', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+  },
+  (t) => [
+    index('events_project_recent').on(t.projectId, t.createdAt),
+    index('events_type_project').on(t.type, t.projectId),
+    index('events_project_timeline')
+      .on(t.projectId, t.createdAt)
+      .where(
+        sql`NOT (${t.type} = 'run.updated' AND json_type(${t.payload}, '$.method') IS NOT NULL)`,
+      ),
+  ],
+);
+export const outbox = sqliteTable(
+  'outbox_events',
+  {
+    id: text('id')
+      .primaryKey()
+      .references(() => events.id),
+    projectId: projectId(),
+    deliveredAt: integer('delivered_at'),
+    attempts: integer('attempts').notNull().default(0),
+  },
+  (t) => [
+    index('outbox_pending')
+      .on(t.deliveredAt)
+      .where(sql`${t.deliveredAt} IS NULL`),
+  ],
+);
 
 export const deployments = sqliteTable('deployments', {
   ...base(),

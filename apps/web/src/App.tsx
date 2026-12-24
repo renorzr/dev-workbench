@@ -60,7 +60,7 @@ import {
   BookOpen,
 } from 'lucide-react';
 import { RenderMarkdown } from './MarkdownContent';
-import { AttachmentPicker } from './AttachmentPicker';
+import { AttachmentPicker, useAttachmentPaste } from './AttachmentPicker';
 import { TicketBatchCard } from './TicketBatchCard';
 import { TicketDependencies } from './TicketDependencies';
 import { TicketAcceptance } from './TicketAcceptance';
@@ -86,7 +86,7 @@ import type {
   RuntimeConfig,
   TestScope,
 } from '@workbench/shared';
-import { api, ApiError } from './api';
+import { api, ApiError, schedulePoll, ticketPollDelay } from './api';
 import { browserTimeZone, formatDate, formatTime, formatDateTime } from './time';
 import { RunActivity } from './RunActivity';
 import { DeploymentPanel } from './DeploymentPanel';
@@ -245,6 +245,7 @@ export default function App() {
     projectId = parts[0] === 'projects' ? parts[1] : undefined,
     view = (parts[2] ?? 'assistant') as View,
     detailId = parts[3];
+  const ticketView = view === 'tickets';
   const project = projects.find((p) => p.id === projectId);
   const navigate = useCallback((next: string) => {
     history.pushState({}, '', next);
@@ -263,9 +264,16 @@ export default function App() {
   } | null>(null);
   const selectedProject = useRef(projectId);
   selectedProject.current = projectId;
+  const currentTicketView = useRef(ticketView);
+  currentTicketView.current = ticketView;
   const reload = useCallback(() => {
-    if (selectedProject.current !== projectId) return Promise.resolve();
-    if (reloading.current && reloading.current.projectId === projectId)
+    if (selectedProject.current !== projectId || currentTicketView.current !== ticketView)
+      return Promise.resolve();
+    if (
+      reloading.current &&
+      !reloading.current.controller.signal.aborted &&
+      reloading.current.projectId === projectId
+    )
       return reloading.current.promise;
     reloading.current?.controller.abort();
     const entry = { projectId, controller: new AbortController(), promise: Promise.resolve() };
@@ -276,9 +284,14 @@ export default function App() {
           signal: entry.controller.signal,
         });
         const next = projectId
-          ? await api<Snapshot>(`/api/projects/${projectId}/snapshot`, 'GET', undefined, {
-              signal: entry.controller.signal,
-            })
+          ? await api<Snapshot>(
+              `/api/projects/${projectId}/snapshot${ticketView ? '?view=tickets' : ''}`,
+              'GET',
+              undefined,
+              {
+                signal: entry.controller.signal,
+              },
+            )
           : null;
         if (entry.controller.signal.aborted || selectedProject.current !== projectId) return;
         setProjects(ps);
@@ -296,23 +309,25 @@ export default function App() {
       }
     })();
     return entry.promise;
-  }, [projectId]);
+  }, [projectId, ticketView]);
   useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
     setSnapshot(null);
     const poll = async () => {
       await reload();
-      if (!disposed) timer = setTimeout(() => void poll(), 5000);
+      schedulePoll(controller.signal, ticketView ? 15000 : 5000, poll);
     };
     void poll();
     return () => {
-      disposed = true;
-      clearTimeout(timer);
-      if (reloading.current && reloading.current.projectId === projectId)
+      controller.abort();
+      if (
+        reloading.current &&
+        !reloading.current.controller.signal.aborted &&
+        reloading.current.projectId === projectId
+      )
         reloading.current.controller.abort();
     };
-  }, [reload, projectId]);
+  }, [reload, projectId, ticketView]);
   useEffect(() => {
     let disposed = false,
       ws: WebSocket | undefined,
@@ -325,7 +340,15 @@ export default function App() {
         setConnected(true);
         void reload();
       };
-      ws.onmessage = () => {
+      ws.onmessage = (message) => {
+        if (ticketView) {
+          if (document.hidden) return;
+          const event = JSON.parse(message.data);
+          if (event.projectId && event.projectId !== projectId) return;
+          // RunActivity independently follows the output stream.
+          if (event.type === 'run.updated' && event.payload?.method) return;
+          if (event.type === 'connected' || event.type === 'resource.cleanup_checked') return;
+        }
         if (!refresh)
           refresh = setTimeout(() => {
             refresh = undefined;
@@ -345,7 +368,7 @@ export default function App() {
       if (refresh) clearTimeout(refresh);
       ws?.close();
     };
-  }, [reload, auth]);
+  }, [reload, auth, ticketView, projectId]);
   useEffect(() => {
     const access = new URLSearchParams(location.hash.slice(1)).get('access');
     if (access) {
@@ -931,6 +954,7 @@ function Chat({
     setOutbox(next);
   };
   const [uploading, setUploading] = useState(false);
+  const chatPaste = useAttachmentPaste(setInput);
   const sending = outbox.some(
     (message) => message.conversationId === conversationId && message.status === 'SENDING',
   );
@@ -1377,8 +1401,9 @@ function Chat({
         )}
         <form className="composer" onSubmit={submit}>
           <textarea
+            onPaste={chatPaste.onPaste}
             aria-label="发送给 Assistant"
-            placeholder={`与 ${snapshot.project.name} 的 Assistant 对话…`}
+            placeholder={`与 ${snapshot.project.name} 的 Assistant 对话，可直接粘贴图片…`}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -1390,6 +1415,7 @@ function Chat({
           />
           <div className="composer-toolbar">
             <AttachmentPicker
+              ref={chatPaste.picker}
               key={conversationId}
               projectId={snapshot.project.id}
               disabled={sending || working || !conversationId}
@@ -1731,8 +1757,8 @@ function TicketsPanel({
 }) {
   const [filter, setFilter] = useState('ALL'),
     [query, setQuery] = useState('');
-  const deploymentReview = useDeploymentReview(snapshot.project);
   const ticket = snapshot.tickets.find((t) => t.id === selectedId);
+  const deploymentReview = useDeploymentReview(snapshot.project, ticket?.status);
   const filtered = snapshot.tickets.filter(
     (t) =>
       (filter === 'ALL' ||
@@ -1896,6 +1922,8 @@ function TicketDetail({
   const [preview, setPreview] = useState(false);
   const [sending, setSending] = useState(false);
   const [answer, setAnswer] = useState('');
+  const replyPaste = useAttachmentPaste(setFeedback);
+  const answerPaste = useAttachmentPaste(setAnswer);
   const [diff, setDiff] = useState('');
   const [diffSource, setDiffSource] = useState('');
   const [related, setRelated] = useState<Run[]>([]);
@@ -1927,10 +1955,11 @@ function TicketDetail({
     setHistoryLoaded(false);
   }, [ticket.id]);
   useEffect(() => {
+    if (tab !== 'discussion' && tab !== 'plan') return;
     let disposed = false;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
+      let succeeded = false;
       try {
         const [nextPlans, entries] = await Promise.all([
           api<Plan[]>(`/api/tickets/${ticket.id}/plans`, 'GET', undefined, {
@@ -1941,6 +1970,7 @@ function TicketDetail({
           }),
         ]);
         if (!disposed) {
+          succeeded = true;
           setPlans(nextPlans);
           setDiscussion(entries);
           setDiscussionError('');
@@ -1949,31 +1979,43 @@ function TicketDetail({
       } catch (error) {
         if (!disposed) setDiscussionError(error instanceof Error ? error.message : '讨论加载失败');
       } finally {
-        if (!disposed) timer = setTimeout(() => void refresh(), 3000);
+        if (!disposed)
+          schedulePoll(
+            controller.signal,
+            succeeded ? ticketPollDelay(ticket.status, 3000) : 3000,
+            refresh,
+          );
       }
     };
     void refresh();
     return () => {
       disposed = true;
       controller.abort();
-      clearTimeout(timer);
     };
-  }, [ticket.id, ticket.updatedAt, ticket.currentPlanId, ticket.status]);
+  }, [ticket.id, ticket.updatedAt, ticket.currentPlanId, ticket.status, tab]);
   useEffect(() => {
+    setHistoryError('');
+    setHistoryLoaded(false);
+  }, [tab]);
+  useEffect(() => {
+    if (tab !== 'execution' && tab !== 'timeline') return;
     let disposed = false;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
+      let succeeded = false;
       try {
         const [runs, events] = await Promise.all([
           api<Run[]>(`/api/tickets/${ticket.id}/runs`, 'GET', undefined, {
             signal: controller.signal,
           }),
-          api<WorkbenchEvent[]>(`/api/tickets/${ticket.id}/timeline`, 'GET', undefined, {
-            signal: controller.signal,
-          }),
+          tab === 'timeline'
+            ? api<WorkbenchEvent[]>(`/api/tickets/${ticket.id}/timeline`, 'GET', undefined, {
+                signal: controller.signal,
+              })
+            : [],
         ]);
         if (!disposed) {
+          succeeded = true;
           setRelated(runs);
           setTimeline(events);
           setHistoryError('');
@@ -1982,16 +2024,16 @@ function TicketDetail({
       } catch (error) {
         if (!disposed) setHistoryError(error instanceof Error ? error.message : '执行历史加载失败');
       } finally {
-        if (!disposed) timer = setTimeout(() => void refresh(), 2000);
+        if (!disposed && (!succeeded || !['DONE', 'CANCELLED'].includes(ticket.status)))
+          schedulePoll(controller.signal, 2000, refresh);
       }
     };
     void refresh();
     return () => {
       disposed = true;
       controller.abort();
-      clearTimeout(timer);
     };
-  }, [ticket.id, ticket.updatedAt]);
+  }, [tab, ticket.id, ticket.updatedAt, ticket.status, job?.status]);
   useEffect(() => {
     if (tab !== 'diff') return;
     let disposed = false;
@@ -2011,7 +2053,7 @@ function TicketDetail({
     return () => {
       disposed = true;
     };
-  }, [tab, ticket.id, snapshot.runs.map((r) => r.updatedAt).join(',')]);
+  }, [tab, ticket.id, ticket.updatedAt, job?.updatedAt]);
   const current = plans.find((p) => p.id === ticket.currentPlanId);
   const question = ticket.pendingQuestion;
   const [authorizing, setAuthorizing] = useState(false);
@@ -2279,6 +2321,7 @@ function TicketDetail({
                     }}
                   >
                     <textarea
+                      onPaste={answerPaste.onPaste}
                       aria-label="Ticket 答复"
                       value={answer}
                       onChange={(e) => setAnswer(e.target.value)}
@@ -2287,6 +2330,7 @@ function TicketDetail({
                     />
                     {question.method === 'item/tool/call' && (
                       <AttachmentPicker
+                        ref={answerPaste.picker}
                         key={question.id}
                         projectId={ticket.projectId}
                         onUploading={setAnswerUploading}
@@ -2327,7 +2371,7 @@ function TicketDetail({
                   >
                     预览
                   </button>
-                  <span>支持 Markdown</span>
+                  <span>支持 Markdown 和粘贴图片</span>
                 </div>
                 {preview ? (
                   <div className="issue-comment-preview">
@@ -2335,6 +2379,7 @@ function TicketDetail({
                   </div>
                 ) : (
                   <textarea
+                    onPaste={replyPaste.onPaste}
                     aria-label="Ticket 修改意见"
                     placeholder="留下评论，或告诉 Monitor 需要如何修改方案…"
                     value={feedback}
@@ -2357,6 +2402,7 @@ function TicketDetail({
                   </div>
                 )}
                 <AttachmentPicker
+                  ref={replyPaste.picker}
                   key={ticket.id}
                   projectId={ticket.projectId}
                   disabled={sending}

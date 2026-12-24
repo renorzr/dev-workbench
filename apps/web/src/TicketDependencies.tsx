@@ -1,7 +1,7 @@
 import { TicketNumber, TicketNumberCopy, ticketNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import type { Ticket } from '@workbench/shared';
-import { api } from './api';
+import { api, schedulePoll, ticketPollDelay } from './api';
 
 type Summary = Pick<Ticket, 'id' | 'title' | 'status' | 'currentResultId'>;
 type Detail = {
@@ -31,7 +31,6 @@ export function TicketDependencies({
   useEffect(() => {
     let disposed = false;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
     setDetail(null);
     setError('');
     setEditing(false);
@@ -48,16 +47,15 @@ export function TicketDependencies({
       } catch (e) {
         if (!disposed) setError(e instanceof Error ? e.message : '依赖加载失败');
       } finally {
-        if (!disposed) timer = setTimeout(() => void load(), 2000);
+        if (!disposed) schedulePoll(controller.signal, ticketPollDelay(ticket.status, 2000), load);
       }
     };
     void load();
     return () => {
       disposed = true;
       controller.abort();
-      clearTimeout(timer);
     };
-  }, [ticket.id, onStale]);
+  }, [ticket.id, ticket.status, onStale]);
   const save = async () => {
     setSaving(true);
     try {

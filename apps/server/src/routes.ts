@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { registerStudio } from './modules/studio-routes.js';
 import { registerRepository } from './modules/repository.js';
 import { attachmentBodyLimit, attachmentStream, attachmentUpload } from './modules/attachments.js';
@@ -127,7 +128,16 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
       .parse(request.query);
     return w.projectRuns(project.id, true, offset, size);
   });
-  app.get('/api/projects/:id/snapshot', async (request) => w.snapshot(param(request, 'id'), true));
+  app.get('/api/projects/:id/snapshot', async (request, reply) => {
+    const projectId = param(request, 'id');
+    if ((request.query as { view?: string }).view !== 'tickets') return w.snapshot(projectId, true);
+    // Ticket tabs fetch their own history. Revalidate unchanged project data without resending it.
+    const body = JSON.stringify(w.snapshot(projectId, true, true));
+    const tag = 'W/"' + createHash('sha256').update(body).digest('base64url') + '"';
+    reply.header('Cache-Control', 'private, no-cache').header('ETag', tag);
+    if (request.headers['if-none-match'] === tag) return reply.code(304).send();
+    return reply.type('application/json').send(body);
+  });
   app.patch('/api/projects/:id', async (request) => {
     const project = w.projects.get(param(request, 'id'));
     const input = z
@@ -921,11 +931,24 @@ export function registerRoutes(app: FastifyInstance, w: Workbench) {
   app.get('/api/runs/:id/logs', async (request) => {
     const query = z
       .object({
-        after: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+        after: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+        before: z
+          .union([
+            z.literal('latest'),
+            z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+          ])
+          .optional(),
         limit: z.coerce.number().int().min(1).max(500).default(200),
       })
+      .refine((q) => q.after === undefined || q.before === undefined)
       .parse(request.query);
-    return executionLogPage(db, param(request, 'id'), query.after, query.limit);
+    return executionLogPage(
+      db,
+      param(request, 'id'),
+      query.after ?? 0,
+      query.limit,
+      query.before === 'latest' ? Number.MAX_SAFE_INTEGER : query.before,
+    );
   });
   app.get('/api/runs/:id/events', async (request) => {
     const run = requireValue(

@@ -35,7 +35,6 @@ export function ticketDiscussion(db: Db, ticketId: string): TicketDiscussionEntr
         ]),
       ),
     )
-    .orderBy(asc(events.createdAt))
     .all();
   for (const event of feedback) {
     const body =

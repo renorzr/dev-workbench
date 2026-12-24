@@ -13,9 +13,15 @@ import {
 } from 'lucide-react';
 import { RenderMarkdown } from './MarkdownContent';
 import type { ExecutionLogEvent, ExecutionLogPage, Run } from '@workbench/shared';
-import { api } from './api';
+import { api, schedulePoll } from './api';
 import { formatTime } from './time';
-import { executionActivities, runIsActive, type ExecutionActivity } from './execution-log';
+import {
+  executionActivities,
+  recentLogOffset,
+  maxLogEvents,
+  runIsActive,
+  type ExecutionActivity,
+} from './execution-log';
 const statusLabels: Record<string, string> = {
   RUNNING: '执行中',
   COMPLETED: '已结束',
@@ -179,39 +185,105 @@ function ActivityEntry({ activity: a }: { activity: ExecutionActivity }) {
 export function RunActivity({ run, initiallyOpen = false }: { run: Run; initiallyOpen?: boolean }) {
   const [open, setOpen] = useState(initiallyOpen);
   const [rawOpen, setRawOpen] = useState(false);
-  const [events, setEvents] = useState<ExecutionLogEvent[]>([]);
+  const paged = run.role === 'DEVELOPER';
+  const expandedHistory = useRef(false);
+  const [history, setHistory] = useState({
+    events: [] as ExecutionLogEvent[],
+    hasOlder: false,
+  });
+  const { events, hasOlder } = history;
+  const [olderError, setOlderError] = useState('');
+  const [olderBefore, setOlderBefore] = useState<number | null>(null);
+  useEffect(() => {
+    if (olderBefore === null) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setOlderError('');
+    void api<ExecutionLogPage>(
+      `/api/runs/${run.id}/logs?before=${olderBefore}&limit=${maxLogEvents}`,
+      'GET',
+      undefined,
+      { signal },
+    )
+      .then((page) => {
+        if (!signal.aborted)
+          setHistory((current) => ({
+            events: [...page.events, ...current.events],
+            hasOlder: page.hasMore,
+          }));
+      })
+      .catch((error) => {
+        if (!signal.aborted) setOlderError(error instanceof Error ? error.message : '加载失败');
+      })
+      .finally(() => {
+        if (!signal.aborted) setOlderBefore(null);
+      });
+    return () => controller.abort();
+  }, [olderBefore, run.id]);
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const [retry, setRetry] = useState(0);
-  const cursor = useRef(0);
+  const cursor = useRef<number | null>(null);
   const active = runIsActive(run.status);
   useEffect(() => {
     if (!open) return;
     let disposed = false;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let jumpToLatest = false;
     const load = async () => {
       setLoading(true);
       try {
+        const latest =
+          paged && (cursor.current === null || (jumpToLatest && !expandedHistory.current));
+        const query = latest
+          ? `before=latest&limit=${maxLogEvents}`
+          : `after=${cursor.current ?? 0}&limit=200`;
         const page = await api<ExecutionLogPage>(
-          `/api/runs/${run.id}/logs?after=${cursor.current}&limit=200`,
+          `/api/runs/${run.id}/logs?${query}`,
           'GET',
           undefined,
           { signal: controller.signal },
         );
         if (disposed) return;
+        // A suspended tab may have missed thousands of events. Jump to the tail
+        // unless the user has explicitly requested a continuous history.
+        const rolling = paged && !expandedHistory.current;
+        if (rolling && !latest && page.hasMore) {
+          jumpToLatest = true;
+          schedulePoll(controller.signal, 0, load);
+          return;
+        }
+        if (jumpToLatest && latest && !rolling) {
+          jumpToLatest = false;
+          schedulePoll(controller.signal, 0, load);
+          return;
+        }
+        jumpToLatest = false;
         cursor.current = page.nextCursor;
-        if (page.events.length) setEvents((previous) => [...previous, ...page.events]);
+        if (latest) {
+          setHistory({ events: page.events, hasOlder: page.hasMore });
+        } else if (page.events.length) {
+          setHistory((current) => {
+            const combined = [...current.events, ...page.events];
+            const offset = rolling ? recentLogOffset(combined) : 0;
+            return {
+              ...current,
+              events: offset ? combined.slice(offset) : combined,
+              hasOlder: current.hasOlder || offset > 0,
+            };
+          });
+        }
         setLoaded(true);
         setError('');
         setUpdatedAt(Date.now());
-        if (page.hasMore || active) timer = setTimeout(() => void load(), page.hasMore ? 0 : 1500);
+        const catchUp = !latest && page.hasMore;
+        if (catchUp || active) schedulePoll(controller.signal, catchUp ? 0 : 1500, load);
       } catch (error) {
         if (!disposed) {
           setError(error instanceof Error ? error.message : '日志加载失败');
-          timer = setTimeout(() => void load(), 3000);
+          schedulePoll(controller.signal, 3000, load);
         }
       } finally {
         if (!disposed) setLoading(false);
@@ -221,9 +293,8 @@ export function RunActivity({ run, initiallyOpen = false }: { run: Run; initiall
     return () => {
       disposed = true;
       controller.abort();
-      clearTimeout(timer);
     };
-  }, [run.id, run.status, open, active, retry]);
+  }, [run.id, run.status, open, active, retry, paged]);
   const activities = useMemo(() => executionActivities(events, run.status), [events, run.status]);
   const groups = useMemo(() => {
     const result: { id: string; commands: boolean; items: ExecutionActivity[] }[] = [];
@@ -239,12 +310,25 @@ export function RunActivity({ run, initiallyOpen = false }: { run: Run; initiall
     <details
       className="execution-details"
       open={open}
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onToggle={(e) => {
+        setOpen(e.currentTarget.open);
+        if (!e.currentTarget.open && paged) {
+          cursor.current = null;
+          expandedHistory.current = false;
+          setOlderBefore(null);
+          setOlderError('');
+          setHistory({ events: [], hasOlder: false });
+          setLoaded(false);
+        }
+      }}
     >
       <summary>
         <Activity size={15} />
         执行过程{active && <span className="execution-live">持续更新</span>}
-        <span>{activities.length} 项</span>
+        <span>
+          {hasOlder && '已加载 '}
+          {activities.length} 项
+        </span>
       </summary>
       {open && (
         <div className="execution-log">
@@ -268,13 +352,33 @@ export function RunActivity({ run, initiallyOpen = false }: { run: Run; initiall
               日志加载失败：{error}。保留已加载内容，正在自动重试。
             </div>
           )}
+          {hasOlder && (
+            <button
+              type="button"
+              className="button execution-older"
+              disabled={olderBefore !== null}
+              onClick={() => {
+                expandedHistory.current = true;
+                setOlderBefore(events[0].sequence);
+              }}
+            >
+              {olderBefore !== null ? '正在加载…' : '加载更早的执行过程'}
+            </button>
+          )}
+          {olderError && (
+            <div className="execution-log-error" role="alert">
+              无法加载更早的记录：{olderError}。请重试。
+            </div>
+          )}
           {!activities.length && (
             <p className="execution-log-empty">
               {!loaded
                 ? '正在加载执行日志…'
-                : active
-                  ? '等待命令或工具输出，日志将自动显示。'
-                  : '此 Run 没有记录可展示的命令或工具输出。'}
+                : hasOlder
+                  ? '当前片段没有可展示的内容，可加载更早的执行过程。'
+                  : active
+                    ? '等待命令或工具输出，日志将自动显示。'
+                    : '此 Run 没有记录可展示的命令或工具输出。'}
             </p>
           )}
           <div className="execution-activities">
@@ -291,7 +395,10 @@ export function RunActivity({ run, initiallyOpen = false }: { run: Run; initiall
             open={rawOpen}
             onToggle={(event) => setRawOpen(event.currentTarget.open)}
           >
-            <summary>原始事件（{events.length} 条）</summary>
+            <summary>
+              原始事件（{hasOlder && '已加载 '}
+              {events.length} 条）
+            </summary>
             {rawOpen && <pre className="log-code">{JSON.stringify(events, null, 2)}</pre>}
           </details>
         </div>

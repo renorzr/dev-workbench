@@ -57,6 +57,14 @@ it('periodic snapshots omit large Git recovery payloads while full Run and datab
         ...stamp(),
       })
       .run();
+    const ticketUrl = '/api/projects/compact-p/snapshot?view=tickets';
+    const initial = await app.inject(ticketUrl);
+    expect(initial.json()).toMatchObject({ runs: [], events: [], runCount: 1 });
+    const cached = () =>
+      app.inject({ url: ticketUrl, headers: { 'if-none-match': initial.headers.etag! } });
+    expect((await cached()).statusCode).toBe(304);
+    store.db.update(projects).set({ name: 'Updated' }).where(eq(projects.id, 'compact-p')).run();
+    expect((await cached()).json().project.name).toBe('Updated');
     const response = await app.inject('/api/projects/compact-p/snapshot');
     expect(response.statusCode).toBe(200);
     expect(response.body.length).toBeLessThan(10000);
@@ -266,8 +274,21 @@ it('incremental logs preserve append order across tied/backdated timestamps, pag
       'third',
       'late-but-backdated',
     ]);
+    const tail = (await app.inject('/api/runs/r/logs?before=latest&limit=2')).json();
+    expect(tail.events).toEqual(complete.events.slice(2));
+    expect(tail.hasMore).toBe(true);
+    const earlier = (
+      await app.inject('/api/runs/r/logs?before=' + tail.events[0].sequence + '&limit=2')
+    ).json();
+    expect(earlier.events).toEqual(complete.events.slice(0, 2));
+    expect(earlier.hasMore).toBe(false);
+    append('newest');
+    const newer = (await app.inject('/api/runs/r/logs?after=' + tail.nextCursor)).json();
+    expect(newer.events.map((e: { id: string }) => e.id)).toEqual(['newest']);
     expect((await app.inject('/api/runs/missing/logs')).statusCode).toBe(404);
     for (const query of [
+      'before=0',
+      'before=latest&after=1',
       'after=-1',
       'after=1.5',
       'after=not-a-cursor',

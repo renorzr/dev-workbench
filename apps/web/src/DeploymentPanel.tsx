@@ -5,7 +5,7 @@ import { TicketNumber } from './TicketNumber';
 import { useEffect, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import type { Project, Ticket, DeploymentReview } from '@workbench/shared';
-import { api } from './api';
+import { api, schedulePoll, ticketPollDelay } from './api';
 import { formatDateTime } from './time';
 import { SwitchTicketDeployment, DeploymentStateBadge } from './DeploymentReview';
 type Deployment = {
@@ -98,7 +98,6 @@ export function DeploymentPanel({
   useEffect(() => {
     let disposed = false;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
     async function load() {
       try {
         const [list, config] = await Promise.all([
@@ -122,16 +121,15 @@ export function DeploymentPanel({
       } catch (e) {
         if (!disposed) setError(e instanceof Error ? e.message : '部署记录加载失败');
       } finally {
-        if (!disposed) timer = setTimeout(() => void load(), 2000);
+        if (!disposed) schedulePoll(controller.signal, ticketPollDelay(ticket.status, 2000), load);
       }
     }
     void load();
     return () => {
       disposed = true;
       controller.abort();
-      clearTimeout(timer);
     };
-  }, [ticket.id, ticket.currentResultId, project.id]);
+  }, [ticket.id, ticket.currentResultId, ticket.status, project.id, project.currentDeploymentId]);
   const ticketRecords = records.filter((d) => d.ticketId === ticket.id && !d.batchActionId);
   const pager = usePagedRows(ticketRecords, '部署记录', ticket.id);
   const batch = deploymentReview?.batch;
