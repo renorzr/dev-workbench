@@ -401,7 +401,7 @@ it('uses the committed static recipe across script changes without registering a
     await f.enroll(a.deployment.configHash!);
     await writeFile(
       join(f.configDir, 'deploy.json'),
-      JSON.stringify({ ...JSON.parse(f.config), deploy: { type: 'static' } }),
+      JSON.stringify({ ...JSON.parse(f.config), deploy: { type: 'static' }, rollback: undefined }),
     );
     await writeFile(
       join(f.configDir, 'static.mjs'),
@@ -417,10 +417,24 @@ if (phase==='verify') {
     await git(f.repositoryPath, ['commit', '-am', 'Enable static publishing']);
     const b = await f.create();
     expect(await f.marker()).toBe(b.deployment.id);
-    expect(await readFile(join(b.deployment.artifactPath, 'deployment.log'), 'utf8')).toContain(
-      '[PUBLISHING] static',
-    );
+    const log = await readFile(join(b.deployment.artifactPath, 'deployment.log'), 'utf8');
+    expect(log).toContain('[PUBLISHING] static');
+    const timings = log
+      .split('\n')
+      .filter((line) => line.startsWith('[STATIC] '))
+      .map((line) => JSON.parse(line.slice(9)));
+    expect(timings.map((value) => value.stage)).toEqual(['prepare', 'activate', 'verify']);
+    expect(timings[1].verifiedBytes).toBeGreaterThan(0);
+    expect(timings[2].publicMs).toBeGreaterThan(0);
     expect((await fetch(f.url + '/assets/app-' + a.deployment.id + '.js')).status).toBe(200);
+
+    // No project rollback command. The managed publisher must restore the pointer.
+    await writeFile(f.fail, 'fail');
+    const retry = f.w.tasks.createDeploymentAction(f.project.id, b.ticket.id);
+    await until(() => f.w.tasks.action(retry.id).status === 'FAILED', 15000);
+    expect(f.w.deployments.list(b.ticket.id)[0]!.phase).toBe('ROLLING_BACK');
+    expect(await f.marker()).toBe(b.deployment.id);
+    expect(f.w.projects.get(f.project.id).currentDeploymentId).toBe(b.deployment.id);
   } finally {
     await f.close();
   }

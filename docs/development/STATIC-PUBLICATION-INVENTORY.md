@@ -9,6 +9,21 @@
 3. 部署脚本对历史发布目录只有只读挂载。切换前核对版本标识、目录文件集合、每个文件的长度和 SHA-256。校验失败或切换前中断会保留原入口。验证与回退仍按项目配方执行。
 4. 部署日志的 `[PUBLISHING] static` 记录复用数量、复制数量及字节数、兼容文件数量及字节数，不含版本标识。
 
+## 计时与站点验收
+
+按 deploymentId 关联构建和工作台日志。数据库的 phaseTimes 记录阶段切换，部署创建到开始执行为排队时间。静态发布成功路径在 deployment.log 另记以下单调时钟耗时，单位均为毫秒。
+
+| 日志                | 含义                                                                                                                                                    |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [STATIC] prepare    | 清单和目录预检、兼容文件准备，记录 elapsedMs 和文件数                                                                                                   |
+| [PUBLISHING] static | elapsedMs 包含目录准备、冻结文件检查、链接或复制、版本标识写入。frozenCheckBytes 统计尝试复用前核对的字节。各 WorkerMs 是多路文件处理累计耗时，彼此重叠 |
+| [STATIC] activate   | inventoryMs、treeMs、verifyMs、switchMs 依次记录标识和清单、目录集合、最终文件校验、检查并切换指针。verifiedFiles 和 verifiedBytes 包括兼容文件         |
+| [STATIC] verify     | commandMs 是项目验收命令耗时，publicMs 是工作台请求实际首页和比对版本标识的耗时                                                                         |
+
+serverMaxRssKiB 是服务进程启动以来的峰值。availableBytes 和 filesystemType 来自产物目录所在文件系统。失败或中断可能只有部分记录。分析总时长请使用部署起止时间，避免重复累计阶段和子项。
+
+需要真实站点验收时，配置 verify 命令并确保能从冻结产物运行。命令成功后工作台再检查实际 URL 及版本标识。已登记的静态项目省略 rollback 时由工作台恢复上一个指针，核对上一个版本。显式设置 verify 或 rollback 为 false 会分别关闭相应步骤。验证回退可运行 tests/static-publications.test.ts 中的 committed static recipe 用例。
+
 ## 旧版字符串发布命令的启用条件
 
 只有完整写入新版的静态配方才适合跳过同路径旧文件。管理员核对以下约定后，将已验证部署的 `configHash` 登记为 `data/static-publications.json` 中该项目的 `fullInventoryConfigHash`。首次登记也可以向 `scripts/enroll-static-publication.ts` 传入 `--full-inventory-config-hash <当前配方哈希>`。只影响之后冻结的部署契约，项目 Git 文件和旧部署记录无需修改。
@@ -26,6 +41,12 @@
 ## 验收
 
 运行 `pnpm exec vitest run tests/static-inventory.test.ts tests/static-publications.test.ts`。前者验证路径差集、完整性和隔离，后者使用独立 HTTP 站点和冻结配方，覆盖上线、旧页面资源请求、恢复与回退。
+
+## 云际同内容发布抽样（2026-12-25，UTC）
+
+从 32ffb781 的隔离构建清单每十条取一条并保留 index.html，共 2,573 个文件、212,697,494 字节。独立复制冻结文件和只读旧发布文件。使用独立站点指针，向发布计划提供同路径同摘要的旧文件，逐轮创建空候选目录。每轮全部硬链接，仍校验独立冻结文件和切换前的发布内容。
+
+按照旧、新、新、旧、旧、新的顺序运行，记录 publishStaticInventory 到 activate 返回的墙钟时间。旧版 4374ee8 为 4.458、2.943、3.193 秒，新版为 3.141、2.865、2.648 秒。中位数下降约 10%。同机仍有构建负载，未清除系统缓存。样本不含 prepare、构建、冻结和公网验收，仅用于比较这两步。
 
 ## 云际增量回放（2026-12-21，UTC）
 

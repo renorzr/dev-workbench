@@ -13,7 +13,7 @@ import { id, stamp, emit, requireValue, DomainError } from '@workbench/core';
 import { processStart, processGroupMembers, stopOwnedGroup } from '@workbench/runtime-adapter';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, mkdir, appendFile, cp } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, appendFile, cp, statfs } from 'node:fs/promises';
 import { dirname, resolve, relative, isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { gitFile, gitSnapshot, sameSnapshot } from '../infrastructure/git.js';
@@ -791,6 +791,36 @@ export class Deployments {
       checkActive();
       this.progress.set(d.id, value);
     };
+    const logTiming = async (stage: string, stats: object) => {
+      const disk = await statfs(d.artifactPath).catch(() => undefined);
+      const timing = {
+        deploymentId: d.id,
+        stage,
+        ...stats,
+        serverMaxRssKiB: process.resourceUsage().maxRSS,
+        availableBytes: disk && disk.bavail * disk.bsize,
+        filesystemType: disk?.type,
+      };
+      await appendFile(
+        resolve(d.artifactPath, 'deployment.log'),
+        '\n[STATIC] ' + JSON.stringify(timing) + '\n',
+      ).catch(() => {});
+    };
+    const activate = async () => {
+      const stats = await this.staticPublications.activate(d, track, checkActive);
+      if (stats) await logTiming('activate', stats);
+    };
+    const verify = async (command: string) => {
+      const start = performance.now();
+      await this.command(d, config, 'VERIFYING', command, publishCwd);
+      const check = performance.now();
+      await this.checkPublic(d, config);
+      if (this.staticPublications.enabled(d))
+        await logTiming('verify', {
+          commandMs: check - start,
+          publicMs: performance.now() - check,
+        });
+    };
     try {
       if (
         (!config.artifactExecution || (!artifactId && !resumeId)) &&
@@ -809,10 +839,9 @@ export class Deployments {
         if (['PUBLISHING', 'VERIFYING', 'ROLLING_BACK', 'READY'].includes(d.phase)) {
           if (config.verify === false) throw new Error('发布曾中断，未启用站点验证，需重新部署');
           // A completed publish can have lost its response. Verify it; never replay migrations blindly.
-          await this.staticPublications.activate(d, track, checkActive);
+          await activate();
           this.progress.delete(d.id);
-          await this.command(d, config, 'VERIFYING', config.verify, publishCwd);
-          await this.checkPublic(d, config);
+          await verify(config.verify);
           await registerPublishedResources(d.id, d.artifactPath, config.publishedResources);
           return this.ready(d);
         }
@@ -837,7 +866,14 @@ export class Deployments {
           new Dependencies(this.db).result(d.resultId).commit,
         );
       if (this.staticPublications.enabled(d)) this.update(d.id, { phase: 'PREPARING' });
+      const preparing = performance.now();
       const plan = await this.staticPublications.prepare(d, track);
+      if (plan)
+        await logTiming('prepare', {
+          elapsedMs: performance.now() - preparing,
+          files: plan.items.length,
+          compatibility: plan.compatibility.length,
+        });
       this.progress.delete(d.id);
       this.checkReview(d);
       if (typeof config.deploy === 'string')
@@ -853,15 +889,14 @@ export class Deployments {
         );
         await appendFile(
           resolve(d.artifactPath, 'deployment.log'),
-          `\n[PUBLISHING] static ${JSON.stringify(stats)}\n`,
+          `\n[PUBLISHING] static ${JSON.stringify({ deploymentId: d.id, ...stats })}\n`,
         );
       }
-      await this.staticPublications.activate(d, track, checkActive);
+      await activate();
       await registerPublishedResources(d.id, d.artifactPath, config.publishedResources);
       this.progress.delete(d.id);
       if (config.verify !== false) {
-        await this.command(d, config, 'VERIFYING', config.verify, publishCwd);
-        await this.checkPublic(d, config);
+        await verify(config.verify);
       }
       return this.ready(d);
     } catch (error) {
@@ -895,7 +930,10 @@ export class Deployments {
             } finally {
               await this.staticPublications.rollback(d);
             }
-          } else await this.staticPublications.rollback(d);
+          } else {
+            this.update(d.id, { phase: 'ROLLING_BACK' });
+            await this.staticPublications.rollback(d);
+          }
           if (d.previousDeploymentId) await this.checkPublic(d, config, d.previousDeploymentId);
           message += '；已执行回退';
         } catch (rollbackError) {

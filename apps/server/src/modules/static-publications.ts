@@ -1,4 +1,5 @@
-import { constants, createReadStream } from 'node:fs';
+import { constants, createReadStream, readFile as readBytes } from 'node:fs';
+import { promisify } from 'node:util';
 import { basename, resolve, dirname, isAbsolute } from 'node:path';
 import type { FileProgress } from './deployment-progress.js';
 import { eq } from 'drizzle-orm';
@@ -73,10 +74,11 @@ async function forFiles(items: Inventory, visit: (item: Inventory[number]) => Pr
   );
   for (const result of results) if (result.status === 'rejected') throw result.reason;
 }
-async function matches(file: string, item: Inventory[number]) {
-  const stat = await lstat(file);
-  if (!stat.isFile() || stat.size !== item.bytes) return false;
-  if (stat.size <= 8 * 1024 * 1024) return digest(await readFile(file)) === item.sha256;
+// The callback API avoids a chain of promises per chunk on the small-file path.
+const readPayload = promisify(readBytes);
+async function matches(file: string, size: number, item: Inventory[number]) {
+  if (size !== item.bytes) return false;
+  if (size <= 8 * 1024 * 1024) return digest(await readPayload(file)) === item.sha256;
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest('hex') === item.sha256;
@@ -167,9 +169,14 @@ export class StaticPublications {
         : '/.workbench-deployment.json';
     return this.relative(this.site(d), path.replace(/^\//, ''));
   }
-  private async regular(file: string) {
-    if (!(await lstat(file)).isFile() || (await realpath(file)) !== file)
+  private async regularStat(file: string) {
+    const stat = await lstat(file);
+    if (!stat.isFile() || (await realpath(file)) !== file)
       throw new Error('静态产物包含符号链接或非普通文件');
+    return stat;
+  }
+  private async regular(file: string) {
+    await this.regularStat(file);
     return file;
   }
   private async state(d: Deployment) {
@@ -292,8 +299,10 @@ export class StaticPublications {
   private async verifyInventory(inventory: Inventory, site: string, track?: Track) {
     let completed = 0;
     await forFiles(inventory, async (item) => {
-      const file = await this.regular(this.relative(site, item.path));
-      if (!(await matches(file, item))) throw new Error(`静态候选版本尚未完整发布：${item.path}`);
+      const file = this.relative(site, item.path);
+      const stat = await this.regularStat(file);
+      if (!(await matches(file, stat.size, item)))
+        throw new Error(`静态候选版本尚未完整发布：${item.path}`);
       track?.({ label: '检查本地产物', completed: ++completed, total: inventory.length });
     });
   }
@@ -492,10 +501,18 @@ export class StaticPublications {
     if (!managed(d) || plan.deploymentId !== d.id) throw Error('静态发布计划与部署不匹配');
     const target = this.site(d),
       source = resolve(d.artifactPath, 'site');
+    const started = performance.now();
     const directories = new Set<string>();
     for (const item of plan.items)
       await this.ensureParent(target, dirname(this.relative(target, item.path)), directories);
     const stats = {
+      directoriesMs: performance.now() - started,
+      // Summed worker durations overlap. Only elapsedMs is wall time.
+      frozenCheckWorkerMs: 0,
+      linkWorkerMs: 0,
+      copyWorkerMs: 0,
+      frozenCheckBytes: 0,
+      elapsedMs: 0,
       linked: 0,
       copied: 0,
       copiedBytes: 0,
@@ -503,15 +520,21 @@ export class StaticPublications {
       compatibilityBytes: plan.compatibility.reduce((sum, item) => sum + item.bytes, 0),
     };
     await forFiles(plan.items, async (item) => {
-      const file = await this.regular(this.relative(source, item.path));
+      const file = this.relative(source, item.path);
+      const frozen = await this.regularStat(file);
       const dest = this.relative(target, item.path);
       const old = plan.reusable.get(item.path);
       let linked = false;
       if (plan.previousTarget && old && old.bytes === item.bytes && old.sha256 === item.sha256) {
         // Reuse must never mask corruption of the independent restore artifact.
-        if (!(await matches(file, item))) throw Error('静态产物校验失败：' + item.path);
-        const candidate = await this.regular(this.relative(plan.previousTarget, item.path));
-        const stat = await lstat(candidate);
+        const checking = performance.now();
+        if (!(await matches(file, frozen.size, item)))
+          throw Error('静态产物校验失败：' + item.path);
+        stats.frozenCheckWorkerMs += performance.now() - checking;
+        stats.frozenCheckBytes += item.bytes;
+        const linking = performance.now();
+        const candidate = this.relative(plan.previousTarget, item.path);
+        const stat = await this.regularStat(candidate);
         if (!(stat.mode & 0o222) && stat.uid === process.getuid?.() && stat.size === item.bytes) {
           try {
             await link(candidate, dest);
@@ -525,11 +548,14 @@ export class StaticPublications {
               throw error;
           }
         }
+        stats.linkWorkerMs += performance.now() - linking;
       }
       if (linked) stats.linked++;
       else {
+        const copying = performance.now();
         await copyFile(file, dest, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
         await chmod(dest, 0o444);
+        stats.copyWorkerMs += performance.now() - copying;
         stats.copied++;
         stats.copiedBytes += item.bytes;
       }
@@ -547,10 +573,12 @@ export class StaticPublications {
       constants.COPYFILE_EXCL,
     );
     await chmod(marker, 0o444);
+    stats.elapsedMs = performance.now() - started;
     return stats;
   }
   async activate(d: Deployment, track?: Track, checkActive?: () => void) {
     if (!this.enabled(d)) return;
+    const started = performance.now();
     await this.verifyMarker(this.site(d), d);
 
     const state = requireValue(await this.state(d), '静态发布记录');
@@ -558,6 +586,7 @@ export class StaticPublications {
     if (state.inventoryHash !== undefined && inventory.hash !== state.inventoryHash)
       throw Error('静态发布清单在发布期间发生变化');
     const extra = state.compatibility ?? [];
+    const checkingTree = performance.now();
     if (managed(d)) {
       const paths = new Set([
         ...inventory.paths,
@@ -566,11 +595,22 @@ export class StaticPublications {
       ]);
       await this.checkTree(this.site(d), paths);
     }
-    await this.verifyInventory([...inventory.items, ...extra], this.site(d), track);
+    const hashing = performance.now();
+    const files = [...inventory.items, ...extra];
+    await this.verifyInventory(files, this.site(d), track);
+    const switching = performance.now();
     const actual = await this.target(d.projectId);
     if (actual !== state.previousTarget && actual !== this.site(d))
       throw new Error('静态站点入口在部署期间被其他操作修改');
     await this.switch(d.projectId, this.site(d), checkActive);
+    return {
+      inventoryMs: checkingTree - started,
+      treeMs: hashing - checkingTree,
+      verifyMs: switching - hashing,
+      switchMs: performance.now() - switching,
+      verifiedFiles: files.length,
+      verifiedBytes: files.reduce((sum, item) => sum + item.bytes, 0),
+    };
   }
   async rollback(d: Deployment) {
     if (!this.enabled(d)) return;
