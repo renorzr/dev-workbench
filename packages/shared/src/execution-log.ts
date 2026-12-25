@@ -74,7 +74,11 @@ export function executionActivities(
     const p = event.payload;
     const item = record(p.item);
     const key = activityKey(event);
-    if (event.type === 'workbench/userAnswer') {
+    if (event.type === 'workbench/assistantEvidence') {
+      const a = ensure(event.id, 'tool', 'Assistant 核对来源对话', event.createdAt);
+      a.output = string(p.quote);
+      a.status = 'COMPLETED';
+    } else if (event.type === 'workbench/userAnswer') {
       const a = ensure(event.id, 'answer', '用户答复', event.createdAt);
       a.output = `**问题**\n\n${string(p.question)}\n\n**答复**\n\n${string(p.answer)}`;
       a.status = 'COMPLETED';

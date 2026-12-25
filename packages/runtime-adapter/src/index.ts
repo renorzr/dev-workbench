@@ -75,6 +75,7 @@ export interface RunOptions {
   onTurn: (turnId: string) => void;
   onEvent: (event: RuntimeEvent) => void;
   reportOnly?: boolean;
+  evidenceOnly?: boolean;
   discardOutput?: () => boolean;
   onRequest: (request: RuntimeRequest) => Promise<unknown>;
 }
@@ -408,8 +409,9 @@ export class CodexRuntime implements Runtime {
             },
           }
         : {}),
-      ...(options.reportOnly
+      ...(options.reportOnly || options.evidenceOnly
         ? {
+            ...(options.evidenceOnly ? { ephemeral: true } : {}),
             config: {
               'features.shell_tool': false,
               'features.unified_exec': false,
@@ -420,11 +422,13 @@ export class CodexRuntime implements Runtime {
           }
         : {}),
       ...(options.model ? { model: options.model } : {}),
-      developerInstructions: options.reportOnly
-        ? '你只负责根据提供的证据整理执行报告。禁止使用工具或执行任何操作。'
-        : options.role === 'DEVELOPER' && sandbox !== 'read-only'
-          ? '你是工作台 Developer。持续推进当前授权目标，主动排障和验证，直到交付或确有无法自行消除的障碍。不自动合并主分支。禁止自行创建子 Agent。'
-          : '你是工作台只读 Agent。主动调查到取得可核验证据，遇到工具限制时尝试其他获准路径。可以调查代码，不可修改项目。联网仅用于任务所需的只读查询，禁止远端写操作或泄露凭证。排查 GitHub Actions 时优先用 gh，若日志缓存不可写或运行正在重试，用 gh api repos/{owner}/{repo}/actions/jobs/{job_id}/logs 读取对应任务日志。正式研发只能提议 Ticket 草稿，创建和授权须由用户点击界面选项。禁止自行创建子 Agent。',
+      developerInstructions: options.evidenceOnly
+        ? '你是项目 Assistant，只能从提供的历史回复摘录可核对的事实。禁止调用工具、执行操作、代用户授权或决策。'
+        : options.reportOnly
+          ? '你只负责根据提供的证据整理执行报告。禁止使用工具或执行任何操作。'
+          : options.role === 'DEVELOPER' && sandbox !== 'read-only'
+            ? '你是工作台 Developer。持续推进当前授权目标，主动排障和验证，直到交付或确有无法自行消除的障碍。不自动合并主分支。禁止自行创建子 Agent。'
+            : '你是工作台只读 Agent。主动调查到取得可核验证据，遇到工具限制时尝试其他获准路径。可以调查代码，不可修改项目。联网仅用于任务所需的只读查询，禁止远端写操作或泄露凭证。排查 GitHub Actions 时优先用 gh，若日志缓存不可写或运行正在重试，用 gh api repos/{owner}/{repo}/actions/jobs/{job_id}/logs 读取对应任务日志。正式研发只能提议 Ticket 草稿，创建和授权须由用户点击界面选项。禁止自行创建子 Agent。',
     };
     let threadId = options.threadId;
     let activeModel = options.model;

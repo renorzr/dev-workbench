@@ -233,3 +233,37 @@ it('drains runaway output without dispatching the backlog before the interrupt a
     await runtime.stop();
   }
 });
+
+it('uses an isolated ephemeral read-only thread for Assistant evidence lookup', async () => {
+  const runtime = new CodexRuntime({
+    cwd: process.cwd(),
+    binary: process.execPath,
+    args: [resolve('tests/fixtures/codex.mjs')],
+  });
+  const requests = vi.spyOn(runtime, 'request');
+  try {
+    await runtime.run({
+      ...options('lookup'),
+      evidenceOnly: true,
+      sandbox: 'read-only',
+      networkAccess: false,
+      tools: [],
+    });
+    const thread = requests.mock.calls.find(([method]) => method === 'thread/start')![1];
+    expect(thread).toMatchObject({
+      ephemeral: true,
+      sandbox: 'read-only',
+      config: {
+        'features.shell_tool': false,
+        'features.multi_agent': false,
+        web_search: 'disabled',
+      },
+    });
+    expect(thread).not.toHaveProperty('dynamicTools');
+    expect(requests.mock.calls.find(([method]) => method === 'turn/start')![1]).toMatchObject({
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    });
+  } finally {
+    await runtime.stop();
+  }
+});
